@@ -1,6 +1,6 @@
 # Knowledge RAG on Dokploy
 
-Deploy `compose.yaml` as one Docker Compose release on the GPU node after the Linux/amd64 images are loaded there. The release uses a local application image tagged with the Git commit and local, verified Python, MariaDB and Redis images. The deployment inputs are `KNOWLEDGE_RELEASE_SHA`, `KNOWLEDGE_MODEL_IMAGE`, `KNOWLEDGE_MARIADB_IMAGE`, `KNOWLEDGE_REDIS_IMAGE` and `KNOWLEDGE_ROOT`.
+Deploy `compose.yaml` as one Docker Compose release on the GPU node after the Linux/amd64 images are loaded there. The release uses a local application image tagged with the Git commit and local, verified Python, MariaDB and Redis images. Set `KNOWLEDGE_RELEASE_SHA`, `KNOWLEDGE_MODEL_IMAGE`, `KNOWLEDGE_MARIADB_IMAGE`, `KNOWLEDGE_REDIS_IMAGE` and `KNOWLEDGE_ROOT`. Set `KNOWLEDGE_BACKEND_SUBNET` to an unused private subnet after checking the node's routes and Docker networks.
 
 Build the Linux application from the pinned source with vendored dependencies, then place the binary next to this directory's Dockerfile in a staging build context.
 

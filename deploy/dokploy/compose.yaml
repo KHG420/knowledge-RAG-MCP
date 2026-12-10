@@ -186,6 +186,9 @@ networks:
     name: dokploy-network
   backend:
     internal: true
+    ipam:
+      config:
+        - subnet: ${KNOWLEDGE_BACKEND_SUBNET:?set an unused private subnet on the deployment node}
 
 volumes:
   knowledge_data:

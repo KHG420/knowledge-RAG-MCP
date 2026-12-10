@@ -1,4 +1,4 @@
-ARG RUNTIME_BASE
+ARG RUNTIME_BASE=knowledge-rag/python:3.13-slim-trixie-168d3a5d10f2
 FROM ${RUNTIME_BASE}
 ARG REVISION
 LABEL org.opencontainers.image.revision=${REVISION}
