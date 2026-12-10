@@ -5,9 +5,11 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"knowledge-mcp/internal/knowledge"
@@ -210,6 +212,16 @@ func BuildMux(srv *Server) http.Handler {
 	// Metrics middleware: count every API request.
 	next := handler
 	handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, component := range strings.Split(r.URL.Path, "/") {
+			if component == "." || component == ".." {
+				writeError(w, http.StatusBadRequest, "invalid route path")
+				return
+			}
+		}
+		if kb := r.URL.Query().Get("kb"); kb != "" && srv.Service().ValidateComponent(kb) != nil {
+			writeError(w, http.StatusBadRequest, "invalid knowledge base name")
+			return
+		}
 		IncrementRequestCounter()
 		next.ServeHTTP(w, r)
 	})
@@ -233,6 +245,7 @@ func Start(srv *Server, port string) error {
 func StartWithContext(parentCtx context.Context, srv *Server, port string) error {
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
+	srv.uploadCtx = ctx
 
 	handler := BuildMux(srv)
 
@@ -270,18 +283,43 @@ func StartWithContext(parentCtx context.Context, srv *Server, port string) error
 	}()
 
 	// ── Listen (dual-stack fallback: tcp → tcp4 → tcp6) ──
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
-	ln, err := net.Listen("tcp", ":"+port)
+	server := &http.Server{
+		Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 90 * time.Second,
+		WriteTimeout: 4 * time.Minute, IdleTimeout: 90 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	address := ":" + port
+	if cfg := srv.Config(); cfg == nil || cfg.APIToken == "" {
+		address = net.JoinHostPort("127.0.0.1", port)
+	}
+	ln, err := net.Listen("tcp", address)
 	if err != nil {
-		ln, err = net.Listen("tcp4", ":"+port)
+		ln, err = net.Listen("tcp4", address)
 	}
 	if err != nil {
-		ln, err = net.Listen("tcp6", ":"+port)
+		ln, err = net.Listen("tcp6", address)
 	}
 	if err != nil {
 		return fmt.Errorf("listen on :%s: %w", port, err)
 	}
 
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		<-ctx.Done()
+		shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		if err := server.Shutdown(shutdown); err != nil {
+			_ = server.Close()
+		}
+		srv.waitForUploads(shutdown)
+	}()
 	srv.Logger().Infof("management server listening on http://localhost:%s", port)
-	return server.Serve(ln)
+	err = server.Serve(ln)
+	cancel()
+	<-stopped
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }

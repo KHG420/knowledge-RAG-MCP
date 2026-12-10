@@ -65,12 +65,16 @@ func (r *LLMQueryRewriter) WithPrompt(p string) *LLMQueryRewriter {
 // If the LLM call fails, times out, or returns no usable output, the fallback
 // rewriter is used instead.
 func (r *LLMQueryRewriter) Rewrite(query string) []string {
+	return r.RewriteContext(context.Background(), query)
+}
+
+func (r *LLMQueryRewriter) RewriteContext(ctx context.Context, query string) []string {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil
 	}
 
-	variants, llmErr := r.llmRewrite(context.Background(), query)
+	variants, llmErr := r.llmRewrite(ctx, query)
 	if llmErr != nil || len(variants) <= 1 {
 		// LLM failed or returned nothing beyond the original query;
 		// fall back to the configured rewriter.
@@ -82,7 +86,6 @@ func (r *LLMQueryRewriter) Rewrite(query string) []string {
 // llmRewrite attempts to generate query variants via the LLM, always
 // guaranteeing the original query is first. Returns a non-nil error on
 // any LLM failure (network, timeout, empty response).
-// TODO: accept ctx from the caller once QueryRewriter interface supports it.
 func (r *LLMQueryRewriter) llmRewrite(ctx context.Context, query string) ([]string, error) {
 	fullPrompt := r.prompt + "\n" + query
 	resp, err := r.completer.Complete(ctx, fullPrompt)

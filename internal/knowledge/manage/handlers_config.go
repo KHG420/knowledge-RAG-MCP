@@ -287,23 +287,31 @@ func (srv *Server) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 	restartRequired := false
 	changes := []string{}
 
-	// ── Hot-reloadable: Embedder ──
+	// Model changes take effect together with the model-bound search index.
+	embedderChanged := false
 	if req.EmbedEndpoint != nil {
 		cfg.EmbedEndpoint = *req.EmbedEndpoint
 		changes = append(changes, "embedEndpoint")
-		srv.reloadEmbedder(cfg)
+		embedderChanged = true
 	}
 	if req.EmbedModel != nil {
 		cfg.EmbedModel = *req.EmbedModel
-		srv.reloadEmbedder(cfg)
+		embedderChanged = true
 	}
 	if req.EmbedDim != nil {
 		cfg.EmbedDim = *req.EmbedDim
-		srv.reloadEmbedder(cfg)
+		embedderChanged = true
 	}
 	if req.EmbedAPIKey != nil {
 		if *req.EmbedAPIKey != "" && *req.EmbedAPIKey != "***" {
 			cfg.EmbedAPIKey = *req.EmbedAPIKey
+			embedderChanged = true
+		}
+	}
+	if embedderChanged {
+		if cfg.Production {
+			restartRequired = true
+		} else {
 			srv.reloadEmbedder(cfg)
 		}
 	}
@@ -531,7 +539,7 @@ func (srv *Server) reloadEmbedder(cfg *config.Config) {
 	if model == "" {
 		model = "bge-m3"
 	}
-	opts = append(opts, knowledge.WithModel(model))
+	opts = append(opts, knowledge.WithModel(model), knowledge.WithEmbeddingRevision(cfg.EmbedRevision))
 	if cfg.EmbedDim > 0 {
 		opts = append(opts, knowledge.WithDim(cfg.EmbedDim))
 	}

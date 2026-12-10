@@ -34,6 +34,9 @@ const (
 // UploadDocument ingests a file into the knowledge base.
 // It is a convenience wrapper around UploadDocumentWithProgress with no progress callback.
 func (s *Store) UploadDocument(path string, tags ...string) (DocumentMeta, error) {
+	if db, ok := s.backend.(*MySQLBackend); ok {
+		return s.publishFile(context.Background(), db, path, "", nil, tags...)
+	}
 	// Delegate to ingest engine when available (Phase 3.5).
 	if s.ingestSvc != nil {
 		meta, err := s.ingestSvc.UploadDocument(path, tags...)
@@ -71,6 +74,9 @@ func (s *Store) UploadDocument(path string, tags ...string) (DocumentMeta, error
 //  6. indexing  — Write CHUNKS.toml search index with vector embeddings.
 //  7. complete  — Copy source, write raw text, update INDEX.md.
 func (s *Store) UploadDocumentWithProgress(path string, progress ProgressFunc, tags ...string) (DocumentMeta, error) {
+	if db, ok := s.backend.(*MySQLBackend); ok {
+		return s.publishFile(context.Background(), db, path, "", progress, tags...)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

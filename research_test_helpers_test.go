@@ -22,11 +22,7 @@ func newTestResearchStore(t *testing.T) *knowledge.Store {
 // backend, used to inject failures into the real search path.
 func newTestResearchStoreWithBackend(t *testing.T, backend knowledge.StorageBackend) *knowledge.Store {
 	t.Helper()
-	// Isolate the default data/task directory so tests never read or write the
-	// user's real ~/knowledge_base.
-	t.Setenv("HOME", t.TempDir())
-
-	store := knowledge.NewStoreWithBackend(backend)
+	store := knowledge.NewStoreWithBackendAt(backend, t.TempDir())
 	logger := logging.NewNopLogger()
 
 	eng := search.New(store.Mutex(), logger.WithModule("search"))

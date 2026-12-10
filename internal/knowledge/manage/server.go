@@ -5,6 +5,7 @@
 package manage
 
 import (
+	"context"
 	"sync"
 
 	"knowledge-mcp/internal/config"
@@ -41,6 +42,8 @@ type Server struct {
 
 	// ── Upload task manager (shared reference) ──
 	taskManager *knowledge.UploadTaskManager
+	uploads     chan struct{}
+	uploadCtx   context.Context
 
 	// ── Infrastructure ──
 	logger *logging.Logger
@@ -75,6 +78,8 @@ func New(
 		gpuScheduler: gpuSched,
 		kbRouter:     router,
 		taskManager:  taskMgr,
+		uploads:      make(chan struct{}, 2),
+		uploadCtx:    context.Background(),
 		logger:       logger,
 		mu:           mu,
 	}
@@ -82,7 +87,7 @@ func New(
 
 // ── Accessors ────────────────────────────────────────────────────────────────
 
-func (s *Server) Service() knowledge.ManageService              { return s.svc }
+func (s *Server) Service() knowledge.ManageService { return s.svc }
 func (s *Server) Config() *config.Config {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -93,9 +98,9 @@ func (s *Server) SetConfig(cfg *config.Config) {
 	defer s.mu.Unlock()
 	s.config = cfg
 }
-func (s *Server) ConfigPath() string                            { return s.configPath }
-func (s *Server) SetConfigPath(p string)                        { s.configPath = p }
-func (s *Server) Backend() knowledge.StorageBackend             { return s.backend }
+func (s *Server) ConfigPath() string                { return s.configPath }
+func (s *Server) SetConfigPath(p string)            { s.configPath = p }
+func (s *Server) Backend() knowledge.StorageBackend { return s.backend }
 func (s *Server) Embedder() knowledge.Embedder {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -116,18 +121,18 @@ func (s *Server) SetReranker(r knowledge.Reranker) {
 	defer s.mu.Unlock()
 	s.reranker = r
 }
-func (s *Server) VectorIndex() interface{}                { return s.vectorIndex }
-func (s *Server) SetVectorIndex(vi interface{})           { s.vectorIndex = vi }
-func (s *Server) KBName() string                                { return s.kbName }
-func (s *Server) SetKBName(n string)                            { s.kbName = n }
-func (s *Server) DataDir() string                               { return s.dataDir }
-func (s *Server) SetDataDir(d string)                           { s.dataDir = d }
-func (s *Server) GPUScheduler() *knowledge.GPUScheduler         { return s.gpuScheduler }
-func (s *Server) SetGPUScheduler(gs *knowledge.GPUScheduler)    { s.gpuScheduler = gs }
-func (s *Server) KBRouter() *knowledge.KBRouter                 { return s.kbRouter }
-func (s *Server) SetKBRouter(r *knowledge.KBRouter)             { s.kbRouter = r }
+func (s *Server) VectorIndex() interface{}                       { return s.vectorIndex }
+func (s *Server) SetVectorIndex(vi interface{})                  { s.vectorIndex = vi }
+func (s *Server) KBName() string                                 { return s.kbName }
+func (s *Server) SetKBName(n string)                             { s.kbName = n }
+func (s *Server) DataDir() string                                { return s.dataDir }
+func (s *Server) SetDataDir(d string)                            { s.dataDir = d }
+func (s *Server) GPUScheduler() *knowledge.GPUScheduler          { return s.gpuScheduler }
+func (s *Server) SetGPUScheduler(gs *knowledge.GPUScheduler)     { s.gpuScheduler = gs }
+func (s *Server) KBRouter() *knowledge.KBRouter                  { return s.kbRouter }
+func (s *Server) SetKBRouter(r *knowledge.KBRouter)              { s.kbRouter = r }
 func (s *Server) TaskManager() *knowledge.UploadTaskManager      { return s.taskManager }
 func (s *Server) SetTaskManager(tm *knowledge.UploadTaskManager) { s.taskManager = tm }
-func (s *Server) Logger() *logging.Logger                       { return s.logger }
-func (s *Server) SetLogger(l *logging.Logger)                   { s.logger = l }
-func (s *Server) Mutex() *sync.Mutex                            { return s.mu }
+func (s *Server) Logger() *logging.Logger                        { return s.logger }
+func (s *Server) SetLogger(l *logging.Logger)                    { s.logger = l }
+func (s *Server) Mutex() *sync.Mutex                             { return s.mu }

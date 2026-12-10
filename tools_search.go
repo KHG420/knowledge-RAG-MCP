@@ -3,9 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -89,6 +93,9 @@ func registerSearch(s *server.MCPServer, store *knowledge.Store, logger *logging
 		if searchKW == "" {
 			return mcp.NewToolResultError("question is required — pass the research question or search query"), nil
 		}
+		if utf8.RuneCountInString(searchKW) > 4096 {
+			return mcp.NewToolResultError("question must be at most 4096 characters"), nil
+		}
 
 		limit := 8
 		if v, ok := req.Params.Arguments["limit"].(float64); ok && v > 0 {
@@ -120,11 +127,20 @@ func registerSearch(s *server.MCPServer, store *knowledge.Store, logger *logging
 		}
 
 		kbName := getString(req, "kbName")
-		if kbName != "" && !isPathSafe(kbName) {
+		if kbName != "" && (!isPathSafe(kbName) || store.ValidateComponent(kbName) != nil) {
 			return mcp.NewToolResultError(fmt.Sprintf("invalid kbName %q", kbName)), nil
 		}
 
-		outcome := runResearch(store, searchKW, limit, filter, kbName)
+		scope := knowledge.ReaderLibraries(ctx)
+		if scope != nil && kbName == "" && len(scope) == 1 {
+			kbName = scope[0]
+		}
+		if scope != nil && (kbName == "" || !slices.Contains(scope, kbName)) {
+			return mcp.NewToolResultError("select a knowledge base authorized for this credential"), nil
+		}
+		ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		outcome := runResearchContext(ctx, store, searchKW, limit, filter, kbName)
 
 		// If every KB we attempted failed, surface an MCP-level error rather
 		// than an empty-looking success.
@@ -148,9 +164,32 @@ func registerSearch(s *server.MCPServer, store *knowledge.Store, logger *logging
 			coverage = coveragePartial
 		}
 
-		results := outcome.Hits
-		if results == nil {
-			results = []knowledge.SearchHit{}
+		results := make([]knowledge.SearchHit, 0, len(outcome.Hits))
+		remainingRunes := 20000
+		views := make(map[string]*knowledge.Store)
+		for _, hit := range outcome.Hits {
+			if remainingRunes <= 0 {
+				warnings = append(warnings, "the passage text budget was reached")
+				break
+			}
+			view := views[hit.KBName]
+			if view == nil {
+				view = store.WithKB(hit.KBName)
+				views[hit.KBName] = view
+			}
+			doc, content, truncated, err := view.ResearchPassage(ctx, hit.Document.ID, hit.Location.ChunkID, remainingRunes)
+			if errors.Is(err, knowledge.ErrPassageUnavailable) {
+				continue
+			}
+			if err != nil {
+				return mcp.NewToolResultError("matching passages could not be verified; retry the search"), nil
+			}
+			hit.Document = doc
+			hit.Content.Text = content
+			hit.Content.Truncated = truncated
+			hit.CitationID = knowledge.PassageCitation(hit.KBName, doc.ID, doc.Version, hit.Location.ChunkID)
+			remainingRunes -= utf8.RuneCountInString(content)
+			results = append(results, hit)
 		}
 		envelope := researchEnvelope{
 			Results:     results,
@@ -171,8 +210,12 @@ func registerSearch(s *server.MCPServer, store *knowledge.Store, logger *logging
 
 // runResearch resolves which KBs to search and returns a request-local outcome.
 func runResearch(store *knowledge.Store, query string, limit int, filter knowledge.SearchFilter, kbName string) searchOutcome {
+	return runResearchContext(context.Background(), store, query, limit, filter, kbName)
+}
+
+func runResearchContext(ctx context.Context, store *knowledge.Store, query string, limit int, filter knowledge.SearchFilter, kbName string) searchOutcome {
 	if kbName != "" {
-		hits, err := store.WithKB(kbName).HybridSearch(query, limit, filter)
+		hits, err := store.WithKB(kbName).HybridSearchContext(ctx, query, limit, filter)
 		if err != nil {
 			return searchOutcome{Failed: []kbSearchFailure{{KB: kbName, Message: safeSearchErrorMessage(err)}}}
 		}
@@ -186,7 +229,7 @@ func runResearch(store *knowledge.Store, query string, limit int, filter knowled
 	// back to searching every KB when no router is configured.
 	routedKBs := store.RouteKBs(query)
 	if len(routedKBs) > 0 {
-		return searchMultiKB(store, query, limit, filter, routedKBs)
+		return searchMultiKBContext(ctx, store, query, limit, filter, routedKBs)
 	}
 
 	kbs, err := store.ListKBs()
@@ -196,7 +239,7 @@ func runResearch(store *knowledge.Store, query string, limit int, filter knowled
 			Message: safeSearchErrorMessage(err),
 		}}}
 	}
-	return searchMultiKB(store, query, limit, filter, kbs)
+	return searchMultiKBContext(ctx, store, query, limit, filter, kbs)
 }
 
 // searchMultiKB searches every named KB for up to the final requested limit,
@@ -204,12 +247,20 @@ func runResearch(store *knowledge.Store, query string, limit int, filter knowled
 // KB (rather than limit/N) ensures a single strong KB can supply the full
 // result set instead of being capped at a small per-KB share.
 func searchMultiKB(store *knowledge.Store, query string, limit int, filter knowledge.SearchFilter, kbNames []string) searchOutcome {
+	return searchMultiKBContext(context.Background(), store, query, limit, filter, kbNames)
+}
+
+func searchMultiKBContext(ctx context.Context, store *knowledge.Store, query string, limit int, filter knowledge.SearchFilter, kbNames []string) searchOutcome {
 	if limit <= 0 {
 		limit = 8
 	}
 	var out searchOutcome
 	for _, kb := range kbNames {
-		hits, err := store.WithKB(kb).HybridSearch(query, limit, filter)
+		if err := ctx.Err(); err != nil {
+			out.Failed = append(out.Failed, kbSearchFailure{KB: kb, Message: safeSearchErrorMessage(err)})
+			continue
+		}
+		hits, err := store.WithKB(kb).HybridSearchContext(ctx, query, limit, filter)
 		if err != nil {
 			out.Failed = append(out.Failed, kbSearchFailure{KB: kb, Message: safeSearchErrorMessage(err)})
 			continue

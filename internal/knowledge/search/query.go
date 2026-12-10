@@ -1,6 +1,7 @@
 package search
 
 import (
+	"context"
 	"strings"
 
 	"knowledge-mcp/internal/knowledge"
@@ -9,7 +10,7 @@ import (
 // ── Query rewriting ─────────────────────────────────────────────────────────
 
 // bm25Query returns the BM25 query string after triage-aware rewriting.
-func (e *Engine) bm25Query(query string) string {
+func (e *Engine) bm25Query(ctx context.Context, query string) string {
 	log := e.logger.WithModule("search")
 	qf := analyzeQuery(query)
 	triage := knowledge.TriageQuery(qf)
@@ -20,7 +21,7 @@ func (e *Engine) bm25Query(query string) string {
 	switch triage {
 	case knowledge.TriageComplex:
 		if e.llmRewriter != nil {
-			variants = e.llmRewriter.Rewrite(query)
+			variants = e.llmRewriter.RewriteContext(ctx, query)
 			rewriterName = "llm"
 		} else if e.synonymRewriter != nil {
 			variants = e.synonymRewriter.Rewrite(query)

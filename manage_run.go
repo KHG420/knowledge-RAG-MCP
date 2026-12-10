@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"knowledge-mcp/internal/config"
 	"knowledge-mcp/internal/knowledge"
@@ -36,7 +35,7 @@ func runManage(cfg *config.Config, store *knowledge.Store, logger *logging.Logge
 	// Start the management server in a separate goroutine so we can wait for signals.
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- manage.Start(mgmtSrv, managePort)
+		errCh <- manage.StartWithContext(ctx, mgmtSrv, managePort)
 	}()
 
 	log.Infof("management UI starting on %s", formatManageURL(managePort))
@@ -47,12 +46,11 @@ func runManage(cfg *config.Config, store *knowledge.Store, logger *logging.Logge
 			os.Exit(1)
 		}
 	case <-ctx.Done():
-		log.Infof("shutdown signal received, exiting")
-		// Give manage.Start a moment to clean up its goroutines
-		time.Sleep(100 * time.Millisecond)
+		if err := <-errCh; err != nil {
+			log.Errorf("management shutdown: %v", err)
+		}
 	}
 	logger.Close()
 }
 
 // --- Tool registration ---
-

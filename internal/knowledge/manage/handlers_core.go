@@ -193,11 +193,18 @@ func (srv *Server) handleManageList(w http.ResponseWriter, r *http.Request) {
 
 // handleManageUpload handles file uploads (single or multi-file via multipart).
 func (srv *Server) handleManageUpload(w http.ResponseWriter, r *http.Request) {
-	// SSE streaming mode for real-time upload progress.
-	if r.URL.Query().Get("stream") == "true" {
-		srv.handleManageUploadSSE(w, r)
+	release, ok := srv.admitUpload(w)
+	if !ok {
 		return
 	}
+	// SSE streaming mode for real-time upload progress.
+	if r.URL.Query().Get("stream") == "true" {
+		srv.handleManageUploadSSE(w, r, release)
+		return
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(r.Context(), uploadDeadline)
+	defer cancel()
 
 	log := srv.Logger().WithModule("manage")
 	svc := srv.Service()
@@ -206,22 +213,27 @@ func (srv *Server) handleManageUpload(w http.ResponseWriter, r *http.Request) {
 		svc = svc.WithKBService(kb)
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 500<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, srv.uploadLimit())
 
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		log.Errorf("Upload: parse multipart form failed: %v", err)
 		writeError(w, http.StatusBadRequest, "failed to parse form: "+err.Error())
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 
 	files := r.MultipartForm.File["files"]
+	if len(files) > maxFilesPerUpload {
+		writeError(w, http.StatusBadRequest, "too many files in the upload")
+		return
+	}
 	if len(files) == 0 {
 		// Single file via `file` field (curl-friendly)
 		file, header, err := r.FormFile("file")
 		if err == nil {
 			defer file.Close()
 			log.Debugf("Upload: single file name=%q kb=%q", header.Filename, svc.KBName())
-			meta, err := saveFile(svc, file, header.Filename)
+			meta, err := saveFile(ctx, svc, file, header.Filename, "")
 			if err != nil {
 				log.Errorf("Upload: single file %q failed: %v", header.Filename, err)
 				writeError(w, http.StatusInternalServerError, err.Error())
@@ -262,12 +274,16 @@ func (srv *Server) handleManageUpload(w http.ResponseWriter, r *http.Request) {
 
 	successCount := 0
 	for _, fh := range files {
+		if ctx.Err() != nil {
+			writeNDJSONLine(w, flusher, uploadLine{Done: true, Error: "upload interrupted"})
+			return
+		}
 		file, err := fh.Open()
 		if err != nil {
 			writeNDJSONLine(w, flusher, uploadLine{Name: fh.Filename, Error: err.Error()})
 			continue
 		}
-		meta, err := saveFile(svc, file, fh.Filename)
+		meta, err := saveFile(ctx, svc, file, fh.Filename, "")
 		file.Close()
 		if err != nil {
 			writeNDJSONLine(w, flusher, uploadLine{Name: fh.Filename, Error: err.Error()})
@@ -292,7 +308,13 @@ func (srv *Server) handleManageUpload(w http.ResponseWriter, r *http.Request) {
 // Instead of streaming progress inline, it creates tasks and returns
 // immediately with task IDs. The frontend then subscribes to
 // /api/tasks/{id}/events for real-time progress.
-func (srv *Server) handleManageUploadSSE(w http.ResponseWriter, r *http.Request) {
+func (srv *Server) handleManageUploadSSE(w http.ResponseWriter, r *http.Request, release func()) {
+	queued := false
+	defer func() {
+		if !queued {
+			release()
+		}
+	}()
 	log := srv.Logger().WithModule("manage")
 	svc := srv.Service()
 	kb := r.URL.Query().Get("kb")
@@ -300,13 +322,14 @@ func (srv *Server) handleManageUploadSSE(w http.ResponseWriter, r *http.Request)
 		svc = svc.WithKBService(kb)
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 500<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, srv.uploadLimit())
 
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		log.Errorf("Upload: parse multipart form failed: %v", err)
 		writeError(w, http.StatusBadRequest, "failed to parse form: "+err.Error())
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 
 	// Collect files from both "files" (multiple) and "file" (single) fields.
 	fileHeaders := r.MultipartForm.File["files"]
@@ -316,6 +339,10 @@ func (srv *Server) handleManageUploadSSE(w http.ResponseWriter, r *http.Request)
 			f.Close()
 			fileHeaders = []*multipart.FileHeader{h}
 		}
+	}
+	if len(fileHeaders) > maxFilesPerUpload {
+		writeError(w, http.StatusBadRequest, "too many files in the upload")
+		return
 	}
 	if len(fileHeaders) == 0 {
 		writeError(w, http.StatusBadRequest, "no files uploaded")
@@ -328,6 +355,11 @@ func (srv *Server) handleManageUploadSSE(w http.ResponseWriter, r *http.Request)
 		FileName string `json:"fileName"`
 	}
 	tasks := make([]taskInfo, 0, len(fileHeaders))
+	type job struct {
+		task *knowledge.UploadTask
+		path string
+	}
+	jobs := make([]job, 0, len(fileHeaders))
 
 	for _, fh := range fileHeaders {
 		file, err := fh.Open()
@@ -362,44 +394,8 @@ func (srv *Server) handleManageUploadSSE(w http.ResponseWriter, r *http.Request)
 		dst.Close()
 		file.Close()
 
-		// Create task and launch background processing.
-		tm := srv.TaskManager()
-		kbName := svc.KBName()
-		task := tm.Create(fh.Filename, kbName, tmpDir)
-
-		go func(t *knowledge.UploadTask, taskSvc knowledge.ManageService, path, taskKBName string) {
-			defer func() {
-				if r := recover(); r != nil {
-					t.RecordEvent(knowledge.ProgressEvent{
-						Stage: "error", Status: "error",
-						Detail: fmt.Sprintf("panic: %v", r),
-					})
-					t.MarkError(fmt.Errorf("panic: %v", r))
-				}
-				// Clean up temp directory regardless of outcome.
-				os.RemoveAll(path)
-			}()
-
-			t.RecordEvent(knowledge.ProgressEvent{Stage: "prepare", Status: "pending", Detail: "task queued"})
-
-			// Apply KB scope for this task.
-			scopedSvc := taskSvc
-			if taskKBName != "" {
-				scopedSvc = taskSvc.WithKBService(taskKBName)
-			}
-
-			meta, err := scopedSvc.UploadDocumentWithProgress(path, func(ev knowledge.ProgressEvent) {
-				t.RecordEvent(ev)
-			})
-			if err != nil {
-				t.RecordEvent(knowledge.ProgressEvent{Stage: "error", Status: "error", Detail: err.Error()})
-				t.MarkError(err)
-			} else {
-				t.RecordEvent(knowledge.ProgressEvent{Stage: knowledge.StageComplete, Status: "done", Detail: meta.Slug})
-				t.MarkDone(meta.Slug)
-			}
-		}(task, svc, tmpPath, kbName)
-
+		task := srv.TaskManager().Create(fh.Filename, svc.KBName(), tmpDir)
+		jobs = append(jobs, job{task: task, path: tmpPath})
 		tasks = append(tasks, taskInfo{ID: task.ID, FileName: fh.Filename})
 	}
 
@@ -407,10 +403,36 @@ func (srv *Server) handleManageUploadSSE(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "all files failed to submit")
 		return
 	}
+	queued = true
+	go func() {
+		defer release()
+		ctx, cancel := context.WithTimeout(srv.uploadCtx, uploadDeadline)
+		defer cancel()
+		for _, job := range jobs {
+			runUploadJob(ctx, svc, job.task, job.path)
+		}
+	}()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"message": "tasks created",
 		"tasks":   tasks,
 	})
+}
+
+func runUploadJob(ctx context.Context, svc knowledge.ManageService, task *knowledge.UploadTask, path string) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			task.MarkError(fmt.Errorf("upload processing failed: %v", recovered))
+		}
+	}()
+	task.RecordEvent(knowledge.ProgressEvent{Stage: "prepare", Status: "pending", Detail: "task queued"})
+	meta, err := uploadFile(ctx, svc, path, task.RecordEvent)
+	if err != nil {
+		task.RecordEvent(knowledge.ProgressEvent{Stage: "error", Status: "error", Detail: err.Error()})
+		task.MarkError(err)
+		return
+	}
+	task.RecordEvent(knowledge.ProgressEvent{Stage: knowledge.StageComplete, Status: "done", Detail: meta.Slug})
+	task.MarkDone(meta.Slug)
 }
 
 // ── Task status & SSE handlers ───────────────────────────────────────────────

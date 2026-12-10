@@ -1,10 +1,49 @@
 package config
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestProductionHTTPConfiguration(t *testing.T) {
+	configFile := filepath.Join(t.TempDir(), "missing.toml")
+	digest := sha256.Sum256([]byte("reader-fixture"))
+	t.Setenv("KNOWLEDGE_MCP_PRODUCTION", "true")
+	t.Setenv("KNOWLEDGE_MCP_API_TOKEN", "admin-fixture")
+	t.Setenv("KNOWLEDGE_MCP_READER_GRANTS", fmt.Sprintf(`[{"token_sha256":"%x","knowledge_bases":["claims"]}]`, digest))
+	t.Setenv("EMBED_MODEL", "deployed-model")
+	t.Setenv("EMBED_REVISION", "deployed-revision")
+	cfg, err := LoadHTTP(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.ValidateHTTP(true, true); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.APIToken != "admin-fixture" || cfg.Readers[0].KnowledgeBases[0] != "claims" {
+		t.Fatal("production credentials did not reach the server configuration")
+	}
+	cfg.APIToken = ""
+	if err := cfg.ValidateHTTP(true, true); err == nil {
+		t.Fatal("production administration accepted empty authentication")
+	}
+	if err := os.WriteFile(configFile, []byte("embed_model = \"old-model\""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadHTTP(configFile)
+	if err != nil || cfg.EmbedModel != "deployed-model" || cfg.EmbedRevision != "deployed-revision" {
+		t.Fatal("saved configuration hid the deployed embedding model")
+	}
+	if err := os.WriteFile(configFile, []byte("production = "), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadHTTP(configFile); err == nil {
+		t.Fatal("malformed configuration silently fell back to the environment")
+	}
+}
 
 func TestDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()

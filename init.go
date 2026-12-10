@@ -80,7 +80,7 @@ func initStoreAndLogger(cfg *config.Config) (*knowledge.Store, *logging.Logger, 
 		log.Errorf("failed to connect to MySQL: %v", err)
 		os.Exit(1)
 	}
-	store := knowledge.NewStoreWithBackend(backend)
+	store := knowledge.NewStoreWithBackendAt(backend, cfg.DataDir)
 	log.Infof("MySQL backend: %s/%s", mysqlCfg.Host, mysqlCfg.Database)
 	store.SetLogger(logger.WithModule("store"))
 	store.SetConfig(cfg, findConfigPath())
@@ -181,7 +181,7 @@ func initStoreAndLogger(cfg *config.Config) (*knowledge.Store, *logging.Logger, 
 		if model == "" {
 			model = "bge-m3"
 		}
-		opts = append(opts, knowledge.WithModel(model))
+		opts = append(opts, knowledge.WithModel(model), knowledge.WithEmbeddingRevision(cfg.EmbedRevision))
 		if cfg.EmbedDim > 0 {
 			opts = append(opts, knowledge.WithDim(cfg.EmbedDim))
 		}
@@ -321,18 +321,18 @@ func initStoreAndLogger(cfg *config.Config) (*knowledge.Store, *logging.Logger, 
 	// --- Wire up ManageServer (Phase 3.4: external assembly) ---
 	cfgPath := findConfigPath()
 	mgmtSrv := manage.New(
-		store,                     // ManageService
-		cfg, cfgPath,              // config
-		store.Backend(),           // backend
-		store.Embedder(),          // embedder
-		store.Reranker(),          // reranker
-		store.VectorIndexRaw(),    // vectorIndex
-		store.KBName(),            // kbName
-		store.DataDir(),           // dataDir
-		store.GPUScheduler(),      // gpuScheduler
-		store.KBRouter(),          // kbRouter
-		store.TaskManager(),       // taskManager
-		store.Mutex(),             // mu
+		store,        // ManageService
+		cfg, cfgPath, // config
+		store.Backend(),             // backend
+		store.Embedder(),            // embedder
+		store.Reranker(),            // reranker
+		store.VectorIndexRaw(),      // vectorIndex
+		store.KBName(),              // kbName
+		store.DataDir(),             // dataDir
+		store.GPUScheduler(),        // gpuScheduler
+		store.KBRouter(),            // kbRouter
+		store.TaskManager(),         // taskManager
+		store.Mutex(),               // mu
 		logger.WithModule("manage"), // logger
 	)
 	log.Infof("manage server: wired (port=%s)", cfg.ManagePort)

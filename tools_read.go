@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -39,6 +40,7 @@ func registerRead(s *server.MCPServer, store *knowledge.Store, logger *logging.L
 		mcp.WithString("kbName",
 			mcp.Description(store.ToolReadKbNameDesc()),
 		),
+		mcp.WithString("version", mcp.Description("Expected document version from search results.")),
 	)
 
 	s.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -56,7 +58,14 @@ func registerRead(s *server.MCPServer, store *knowledge.Store, logger *logging.L
 		}
 
 		kbName := getString(req, "kbName")
-		if kbName != "" && !isPathSafe(kbName) {
+		scope := knowledge.ReaderLibraries(ctx)
+		if scope != nil && kbName == "" && len(scope) == 1 {
+			kbName = scope[0]
+		}
+		if scope != nil && (kbName == "" || !slices.Contains(scope, kbName)) {
+			return mcp.NewToolResultError("select a knowledge base authorized for this credential"), nil
+		}
+		if kbName != "" && (!isPathSafe(kbName) || store.ValidateComponent(kbName) != nil) {
 			return mcp.NewToolResultError(fmt.Sprintf("invalid kbName %q", kbName)), nil
 		}
 
@@ -71,7 +80,40 @@ func registerRead(s *server.MCPServer, store *knowledge.Store, logger *logging.L
 			}
 		}
 
-		if strings.ToLower(getString(req, "level")) == "section" {
+		section := strings.EqualFold(getString(req, "level"), "section")
+		if kbName != "" {
+			view := store.WithKB(kbName)
+			doc, body, truncated, err := view.ResearchPassage(ctx, docSlug, chunkID, knowledge.MaxPassageRunes)
+			version := getString(req, "version")
+			if err != nil || (version != "" && version != doc.Version) {
+				return mcp.NewToolResultError("the cited passage is unavailable or has changed; repeat the search"), nil
+			}
+			if section || ctxCount > 0 {
+				if section {
+					body, err = readSection(view, docSlug, chunkID)
+				} else {
+					body, err = view.ReadChunkContext(docSlug, chunkID, ctxCount)
+				}
+				if err != nil {
+					return mcp.NewToolResultError("the requested context could not be read"), nil
+				}
+				body, truncated = knowledge.LimitPassage(body, knowledge.MaxPassageRunes)
+			}
+			ev := knowledge.EvidenceChunk{
+				KBName: kbName, Document: doc, Location: passageLocation(view, docSlug, chunkID),
+				Content: body, Truncated: truncated,
+				CitationID: knowledge.PassageCitation(kbName, docSlug, doc.Version, chunkID),
+				Evidence: knowledge.EvidenceMeta{
+					SourceConfidence: "exact_section", AnswerRelevance: evidenceUnknown, Completeness: evidenceUnknown,
+				},
+			}
+			data, err := json.MarshalIndent(ev, "", "  ")
+			return mcp.NewToolResultText(string(data)), err
+		}
+		if getString(req, "version") != "" {
+			return mcp.NewToolResultError("kbName is required when checking a document version"), nil
+		}
+		if section {
 			text, err := tryReadSection(store, kbName, docSlug, chunkID)
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
@@ -89,6 +131,23 @@ func registerRead(s *server.MCPServer, store *knowledge.Store, logger *logging.L
 		evidence, _ := buildEvidenceJSON(store, kbName, docSlug, chunkID, text)
 		return mcp.NewToolResultText(evidence), nil
 	})
+}
+
+func passageLocation(view *knowledge.Store, slug, chunkID string) knowledge.LocationInfo {
+	location := knowledge.LocationInfo{ChunkID: chunkID}
+	index, err := view.ReadChunksIndex(slug)
+	if err == nil && index != nil {
+		for _, entry := range index.Chunks {
+			if entry.ID == chunkID {
+				location.Section = entry.Section
+				location.Offset = entry.Offset
+				location.PageStart = entry.PageStart
+				location.PageEnd = entry.PageEnd
+				break
+			}
+		}
+	}
+	return location
 }
 
 func readSection(store *knowledge.Store, docSlug, chunkID string) (string, error) {
@@ -213,23 +272,6 @@ func buildEvidenceJSON(store *knowledge.Store, kbName, docSlug, chunkID, text st
 		return string(data), nil
 	}
 
-	// Try to get section/offset/page from the chunks index.
-	sec := ""
-	off := 0
-	ps := 0
-	pe := 0
-	if index, idxErr := s.ReadChunksIndex(docSlug); idxErr == nil && index != nil {
-		for _, entry := range index.Chunks {
-			if entry.ID == chunkID {
-				sec = entry.Section
-				off = entry.Offset
-				ps = entry.PageStart
-				pe = entry.PageEnd
-				break
-			}
-		}
-	}
-
 	evidence := knowledge.EvidenceChunk{
 		KBName: kbName,
 		Document: knowledge.DocumentInfo{
@@ -238,13 +280,7 @@ func buildEvidenceJSON(store *knowledge.Store, kbName, docSlug, chunkID, text st
 			OriginalName: meta.OriginalName,
 			Type:         meta.SourceType,
 		},
-		Location: knowledge.LocationInfo{
-			ChunkID:   chunkID,
-			Section:   sec,
-			Offset:    off,
-			PageStart: ps,
-			PageEnd:   pe,
-		},
+		Location:   passageLocation(s, docSlug, chunkID),
 		Content:    text,
 		CitationID: fmt.Sprintf("%s_%s", docSlug, chunkID),
 	}

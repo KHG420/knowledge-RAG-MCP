@@ -4,9 +4,9 @@ package knowledge
 
 import (
 	"fmt"
+	"knowledge-mcp/internal/knowledge/search/retrieval"
 	"strings"
 	"time"
-	"knowledge-mcp/internal/knowledge/search/retrieval"
 )
 
 // collectEntries gathers all search entries from the knowledge base,
@@ -99,7 +99,7 @@ func (s *Store) collectEntries(filter SearchFilter, queryTerms []string) ([]sear
 					originalName:   meta.OriginalName,
 					pageStart:      e.PageStart,
 					pageEnd:        e.PageEnd,
-					vector:         e.Vector,
+					vector:         index.VectorFor(s.embedder, e.Vector),
 					sectionRole:    e.SectionRole,
 					sectionChunkID: e.SectionChunkID,
 					isPaper:        meta.IsPaper,
@@ -188,7 +188,7 @@ func (s *Store) collectEntriesFromCandidates(candidates map[string]map[string]bo
 				originalName:   meta.OriginalName,
 				pageStart:      e.PageStart,
 				pageEnd:        e.PageEnd,
-				vector:         e.Vector,
+				vector:         index.VectorFor(s.embedder, e.Vector),
 				sectionRole:    e.SectionRole,
 				sectionChunkID: e.SectionChunkID,
 				isPaper:        meta.IsPaper,

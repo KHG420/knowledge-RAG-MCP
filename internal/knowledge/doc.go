@@ -53,6 +53,7 @@ type DocumentInfo struct {
 	Title        string `json:"title,omitempty"`         // human-readable title (e.g. paper title)
 	OriginalName string `json:"original_name,omitempty"` // original filename (e.g. "paper.pdf")
 	Type         string `json:"type,omitempty"`          // source type (e.g. "pdf", "md")
+	Version      string `json:"version,omitempty"`
 }
 
 // LocationInfo pinpoints where a chunk sits inside its source document.
@@ -68,6 +69,8 @@ type LocationInfo struct {
 type HitContent struct {
 	Snippet     string `json:"snippet"`                // whitespace-compacted excerpt centered on the query
 	SectionRole string `json:"section_role,omitempty"` // e.g. "abstract", "introduction"
+	Text        string `json:"text,omitempty"`
+	Truncated   bool   `json:"truncated,omitempty"`
 }
 
 // EvidenceChunk is a full read result with complete source attribution —
@@ -77,6 +80,7 @@ type EvidenceChunk struct {
 	Document   DocumentInfo `json:"document"`
 	Location   LocationInfo `json:"location"`
 	Content    string       `json:"content"`
+	Truncated  bool         `json:"truncated,omitempty"`
 	CitationID string       `json:"citation_id"`        // stable reference, e.g. "{slug}_{chunkID}"
 	Evidence   EvidenceMeta `json:"evidence,omitempty"` // v4: feature-based evidence quality metadata
 }
@@ -274,12 +278,20 @@ func TermFreqsToMap(freqs []TermFreq) map[string]int {
 // When an embedder is configured, it also stores dense vector representations
 // for hybrid BM25 + embedding search.
 type ChunksIndex struct {
-	Slug       string            `toml:"slug"`
-	ChunkCount int               `toml:"chunk_count"`
-	VectorDim  int               `toml:"vector_dim,omitempty"`
-	HasVectors bool              `toml:"has_vectors,omitempty"`
-	Checksum   string            `toml:"checksum,omitempty"` // SHA256 of chunks/*.md files (G10)
-	Chunks     []ChunkIndexEntry `toml:"chunks"`
+	Slug        string            `toml:"slug"`
+	ChunkCount  int               `toml:"chunk_count"`
+	VectorDim   int               `toml:"vector_dim,omitempty"`
+	HasVectors  bool              `toml:"has_vectors,omitempty"`
+	EmbeddingID string            `toml:"embedding_id,omitempty" json:",omitempty"`
+	Checksum    string            `toml:"checksum,omitempty"` // SHA256 of chunks/*.md files (G10)
+	Chunks      []ChunkIndexEntry `toml:"chunks"`
+}
+
+func (idx *ChunksIndex) VectorFor(embedder Embedder, vector []float64) []float64 {
+	if idx.EmbeddingID != EmbeddingIdentity(embedder) {
+		return nil
+	}
+	return vector
 }
 
 // ChunkIndexEntry holds the pre-computed term frequencies, position

@@ -43,9 +43,10 @@ func main() {
 				break
 			}
 		}
-		cfg := config.LoadWithEnvFallback(findConfigPath())
+		cfg := loadServingConfig(true, !mcpOnly)
 		store, logger, mgmtSrv := initStoreAndLogger(cfg)
 		defer logger.Close()
+		defer store.Backend().Close()
 		runServe(cfg, store, logger, mgmtSrv, mcpOnly)
 		return
 	}
@@ -71,9 +72,10 @@ func main() {
 	// Subcommand: manage — start only the web management UI (no MCP server).
 	// Use this alongside stdio mode to manage documents via browser.
 	if len(os.Args) > 1 && os.Args[1] == "manage" {
-		cfg := config.LoadWithEnvFallback(findConfigPath())
+		cfg := loadServingConfig(false, true)
 		store, logger, mgmtSrv := initStoreAndLogger(cfg)
 		defer logger.Close()
+		defer store.Backend().Close()
 		runManage(cfg, store, logger, mgmtSrv)
 		return
 	}
@@ -89,6 +91,18 @@ func main() {
 	fmt.Fprintf(os.Stderr, "  dict gen        Generate domain dictionary from KB chunks (LLM)\n")
 	fmt.Fprintf(os.Stderr, "  setup           Interactive configuration\n")
 	os.Exit(1)
+}
+
+func loadServingConfig(serveMCP, serveManagement bool) *config.Config {
+	cfg, err := config.LoadHTTP(findConfigPath())
+	if err == nil {
+		err = cfg.ValidateHTTP(serveMCP, serveManagement)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	return cfg
 }
 
 // initStoreAndLogger creates and configures the knowledge store and structured

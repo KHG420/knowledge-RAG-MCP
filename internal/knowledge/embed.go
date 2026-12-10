@@ -3,6 +3,7 @@ package knowledge
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,10 +11,11 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"knowledge-mcp/internal/logging"
 	"knowledge-mcp/internal/knowledge/search/retrieval"
+	"knowledge-mcp/internal/logging"
 )
 
 // Embedder generates dense vector representations for text passages.
@@ -29,7 +31,8 @@ type OpenAIEmbedder struct {
 	endpointURL string // full embedding API endpoint URL
 	apiKey      string
 	model       string
-	dim         int
+	revision    string
+	dim         atomic.Int64
 	dimOnce     sync.Once // protects first-write of dim from auto-detection
 	client      *http.Client
 	logger      *logging.Logger
@@ -40,6 +43,22 @@ func (e *OpenAIEmbedder) EndpointURL() string { return e.endpointURL }
 
 // Model returns the configured embedding model name.
 func (e *OpenAIEmbedder) Model() string { return e.model }
+
+func (e *OpenAIEmbedder) EmbeddingIdentity() string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(e.endpointURL+"\x00"+e.model+"\x00"+e.revision)))
+}
+
+// EmbeddingIdentity is empty for local legacy and test embedders.
+func EmbeddingIdentity(embedder Embedder) string {
+	if identified, ok := embedder.(interface{ EmbeddingIdentity() string }); ok {
+		return identified.EmbeddingIdentity()
+	}
+	return ""
+}
+
+func WithEmbeddingRevision(revision string) OpenAIEmbedderOption {
+	return func(e *OpenAIEmbedder) { e.revision = revision }
+}
 
 // OpenAIEmbedderOption configures an OpenAIEmbedder.
 type OpenAIEmbedderOption func(*OpenAIEmbedder)
@@ -69,7 +88,7 @@ func WithModel(model string) OpenAIEmbedderOption {
 // detect it from the first API response.
 func WithDim(dim int) OpenAIEmbedderOption {
 	return func(e *OpenAIEmbedder) {
-		e.dim = dim
+		e.dim.Store(int64(dim))
 	}
 }
 
@@ -286,7 +305,7 @@ func (e *OpenAIEmbedder) embedBatch(ctx context.Context, texts []string) ([][]fl
 	// Detect dimension from first response (thread-safe via sync.Once).
 	if len(vectors) > 0 && len(vectors[0]) > 0 {
 		e.dimOnce.Do(func() {
-			e.dim = len(vectors[0])
+			e.dim.Store(int64(len(vectors[0])))
 		})
 	}
 
@@ -301,7 +320,7 @@ func (e *OpenAIEmbedder) Probe(ctx context.Context) error {
 
 // Dim returns the embedding dimension.
 func (e *OpenAIEmbedder) Dim() int {
-	return e.dim
+	return int(e.dim.Load())
 }
 
 // MockEmbedder returns random-ish vectors for testing and when no embedding
@@ -438,6 +457,9 @@ func (s *Store) SetRerankBatchSize(n int) {
 // enabling hybrid (BM25 + dense) search.
 func (s *Store) SetEmbedder(e Embedder) {
 	s.embedder = e
+	if s.vectorIndex != nil && !s.vectorIndex.SupportsEmbedder(e) {
+		s.vectorIndex = nil
+	}
 	if s.searchEngine != nil {
 		s.searchEngine.SetEmbedder(e)
 	}

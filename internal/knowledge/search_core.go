@@ -6,11 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"knowledge-mcp/internal/cache"
+	"knowledge-mcp/internal/knowledge/search/retrieval"
 	"sort"
 	"strings"
 	"time"
-	"knowledge-mcp/internal/cache"
-	"knowledge-mcp/internal/knowledge/search/retrieval"
 )
 
 func (s *Store) Search(query string, limit int, filters ...SearchFilter) ([]SearchHit, error) {
@@ -421,6 +421,10 @@ func (s *Store) SearchAll(query string, limit int, filters ...SearchFilter) ([]S
 // The limit caps the number of results; hits below 15% of the top BM25 score
 // are trimmed before fusion.
 func (s *Store) HybridSearch(query string, limit int, filters ...SearchFilter) ([]SearchHit, error) {
+	return s.HybridSearchContext(context.Background(), query, limit, filters...)
+}
+
+func (s *Store) HybridSearchContext(ctx context.Context, query string, limit int, filters ...SearchFilter) ([]SearchHit, error) {
 	// Resolve filter.
 	var filter SearchFilter
 	if len(filters) > 0 {
@@ -429,7 +433,7 @@ func (s *Store) HybridSearch(query string, limit int, filters ...SearchFilter) (
 
 	// Delegate to search engine when available.
 	if s.searchEngine != nil {
-		return s.searchEngine.HybridSearch(context.Background(), query, limit, filter)
+		return s.searchEngine.HybridSearch(ctx, query, limit, filter)
 	}
 
 	// Legacy path.
@@ -548,8 +552,8 @@ func (s *Store) HybridSearch(query string, limit int, filters ...SearchFilter) (
 			merged := 0
 			for _, h := range hits {
 				if !existingKeys[h.ID] {
-				parts := strings.SplitN(h.ID, "/", 2)
-				if len(parts) == 2 {
+					parts := strings.SplitN(h.ID, "/", 2)
+					if len(parts) == 2 {
 						entries = append(entries, searchEntry{
 							docSlug: parts[0],
 							chunkID: parts[1],

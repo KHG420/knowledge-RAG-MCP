@@ -107,7 +107,7 @@ func (e *Engine) coarseToFineFilter(query string, entries []searchEntry) ([]sear
 
 // ── Reranking ──────────────────────────────────────────────────────────────
 
-func (e *Engine) rerankTop(query string, entries []searchEntry, scores []float64, limit int) ([]searchEntry, []float64) {
+func (e *Engine) rerankTop(ctx context.Context, query string, entries []searchEntry, scores []float64, limit int) ([]searchEntry, []float64) {
 	if e.reranker == nil || len(entries) == 0 {
 		return entries, scores
 	}
@@ -155,7 +155,7 @@ func (e *Engine) rerankTop(query string, entries []searchEntry, scores []float64
 	if ir, ok := e.reranker.(*knowledge.InfinityReranker); ok {
 		rerankTimeout = ir.Timeout() + 5*time.Second
 	}
-	rerankCtx, rerankCancel := context.WithTimeout(context.Background(), rerankTimeout)
+	rerankCtx, rerankCancel := context.WithTimeout(ctx, rerankTimeout)
 	defer rerankCancel()
 
 	batchSize := e.rerankBatchSize

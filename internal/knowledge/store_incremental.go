@@ -366,16 +366,15 @@ func (s *Store) WriteChunksAtomic(slug string, chunks []string) ([]string, error
 // (7 days) is used. Pass a negative TTL for immediate physical deletion
 // (skip tombstone).
 func (s *Store) RemoveDocumentTombstone(slug string, ttlSeconds int64, reason string) error {
+	if ttlSeconds < 0 {
+		return s.RemoveDocument(slug)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	log := s.logger.WithModule("remove")
 	log.Infof("RemoveDocumentTombstone slug=%q ttl=%ds reason=%q kb=%q", slug, ttlSeconds, reason, s.kbName)
 
-	if ttlSeconds < 0 {
-		// Immediate physical deletion.
-		return s.RemoveDocument(slug)
-	}
 	if ttlSeconds == 0 {
 		ttlSeconds = DefaultTombstoneTTL
 	}
@@ -396,6 +395,7 @@ func (s *Store) RemoveDocumentTombstone(slug string, ttlSeconds int64, reason st
 	if err := tm.Add(slug, docVersion, indexVersion, ttlSeconds, reason); err != nil {
 		return fmt.Errorf("add tombstone: %w", err)
 	}
+	s.InvalidateDoc(slug)
 
 	// Mark the index version as tombstone (if versioned indexing is in use).
 	if activeVer, verErr := s.backend.ActiveVersion(s.kbName, slug); verErr == nil && activeVer > 0 {

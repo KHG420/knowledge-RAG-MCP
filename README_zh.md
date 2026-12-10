@@ -61,6 +61,8 @@ MySQL/MariaDB —— 不存在仅文件系统或零外部依赖的运行模式�
 
 ## 快速开始
 
+Dokploy 容器配置、管理与检索凭据、健康探针和数据卷见 [部署说明](docs/dokploy.md)。
+
 这是唯一受支持的上手路径。可直接复制执行的验证脚本见
 [docs/onboarding.md](docs/onboarding.md)。
 

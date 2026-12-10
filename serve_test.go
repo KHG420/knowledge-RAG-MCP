@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -12,10 +15,58 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 
 	"knowledge-mcp/internal/config"
+	"knowledge-mcp/internal/knowledge"
 	"knowledge-mcp/internal/logging"
 )
 
 const initializeBody = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`
+
+type unreachableBackend struct{ knowledge.StorageBackend }
+
+func (unreachableBackend) Health(context.Context) error {
+	return errors.New("private database address")
+}
+
+func TestProductionMCPScopeAndReadiness(t *testing.T) {
+	store := newTestResearchStore(t)
+	for _, kb := range []string{"claims", "finance"} {
+		if err := store.CreateKB(kb, kb); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := server.NewMCPServer("knowledge-mcp", "test", server.WithToolCapabilities(true))
+	registerAllTools(srv, store, logging.NewNopLogger())
+	const reader = "contract-reader-fixture"
+	cfg := &config.Config{
+		Production: true, APIToken: "admin-fixture",
+		Readers: []config.ReaderGrant{{
+			TokenSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(reader))), KnowledgeBases: []string{"claims"},
+		}},
+	}
+	h, _ := newMCPHandler(cfg, srv, logging.NewNopLogger(), unreachableBackend{})
+	if rec := doRequest(h, http.MethodPost, "/mcp", initializeBody, cfg.APIToken); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("reader endpoint accepted an administration credential: %d", rec.Code)
+	}
+	catalog := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"knowledge_list_kbs","arguments":{}}}`
+	rec := doRequest(h, http.MethodPost, "/mcp", catalog, reader)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "claims") || strings.Contains(rec.Body.String(), "finance") {
+		t.Fatalf("catalog did not respect library scope: %s", rec.Body.String())
+	}
+	for _, call := range []string{
+		`{"name":"knowledge_research","arguments":{"question":"contract","kbName":"finance"}}`,
+		`{"name":"knowledge_read","arguments":{"docSlug":"letter","chunkID":"000","kbName":"finance"}}`,
+	} {
+		request := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":` + call + "}"
+		rec = doRequest(h, http.MethodPost, "/mcp", request, reader)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "authorized for this credential") {
+			t.Fatalf("tool did not reject a library outside the scope: %s", rec.Body.String())
+		}
+	}
+	rec = doRequest(h, http.MethodGet, "/health", "", "")
+	if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "private database address") {
+		t.Fatalf("readiness check returned %d %s", rec.Code, rec.Body.String())
+	}
+}
 
 func newTestMCPHandler(t *testing.T, apiToken string) http.Handler {
 	t.Helper()

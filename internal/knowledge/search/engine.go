@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"knowledge-mcp/internal/knowledge"
-	"knowledge-mcp/internal/logging"
 	"knowledge-mcp/internal/knowledge/search/retrieval"
+	"knowledge-mcp/internal/logging"
 )
 
 // Engine manages the full retrieval pipeline: BM25, vector, hybrid,
@@ -54,9 +54,9 @@ type Engine struct {
 	rerankBatchSize      int // max documents per reranker request (default 20)
 
 	// ── Vector index ──
-	vectorIndex *knowledge.HNSWIndex          // per-KB vector index for fast ANN search
-	vecState    *knowledge.VectorIndexState   // shared vector index cache
-	rerankState *knowledge.RerankCacheState   // shared rerank result cache
+	vectorIndex *knowledge.HNSWIndex        // per-KB vector index for fast ANN search
+	vecState    *knowledge.VectorIndexState // shared vector index cache
+	rerankState *knowledge.RerankCacheState // shared rerank result cache
 
 	// ── Search settings ──
 	searchMode    string  // "hybrid", "bm25", "vector"
@@ -81,11 +81,11 @@ type Engine struct {
 // New creates an Engine with sensible defaults.
 func New(mu *sync.Mutex, logger *logging.Logger) *Engine {
 	return &Engine{
-		searchMode:          "hybrid",
-		rerankEnabled:       true,
-		rrfK:                60.0,
-		bm25K1:              1.2,
-		bm25B:               0.75,
+		searchMode:           "hybrid",
+		rerankEnabled:        true,
+		rrfK:                 60.0,
+		bm25K1:               1.2,
+		bm25B:                0.75,
 		rerankCandidateLimit: 100,
 		rerankBatchSize:      20,
 		abstractBoost:        1.1,
@@ -118,7 +118,9 @@ func (e *Engine) SetKBName(name string) {
 
 	e.vecState.Lock()
 	if cache := e.vecState.Cache(); cache != nil {
-		e.vectorIndex = cache[name]
+		if idx := cache[name]; idx.SupportsEmbedder(e.embedder) {
+			e.vectorIndex = idx
+		}
 	}
 	e.vecState.Unlock()
 }
@@ -134,7 +136,9 @@ func (e *Engine) WithKB(kbName string, chunks knowledge.ChunkStore) knowledge.Se
 	if clone.vecState != nil {
 		clone.vecState.Lock()
 		if cache := clone.vecState.Cache(); cache != nil {
-			clone.vectorIndex = cache[kbName]
+			if idx := cache[kbName]; idx.SupportsEmbedder(e.embedder) {
+				clone.vectorIndex = idx
+			}
 		}
 		clone.vecState.Unlock()
 	}
@@ -147,7 +151,12 @@ func (e *Engine) KBName() string { return e.kbName }
 // ── Embedder ─────────────────────────────────────────────────────────────────
 
 // SetEmbedder configures the vector embedder.
-func (e *Engine) SetEmbedder(emb knowledge.Embedder) { e.embedder = emb }
+func (e *Engine) SetEmbedder(emb knowledge.Embedder) {
+	e.embedder = emb
+	if e.vectorIndex != nil && !e.vectorIndex.SupportsEmbedder(emb) {
+		e.vectorIndex = nil
+	}
+}
 
 // Embedder returns the configured vector embedder, or nil if none.
 func (e *Engine) Embedder() knowledge.Embedder { return e.embedder }
@@ -414,7 +423,7 @@ func (e *Engine) searchImpl(ctx context.Context, question string, limit int, fil
 		log.Debugf("searchImpl done in %v", time.Since(start))
 	}()
 
-	bm25QueryStr := e.bm25Query(question)
+	bm25QueryStr := e.bm25Query(ctx, question)
 	queryTerms, err := retrieval.QueryTerms(bm25QueryStr)
 	if err != nil {
 		return nil, fmt.Errorf("search: %w", err)
@@ -498,7 +507,7 @@ func (e *Engine) searchImpl(ctx context.Context, question string, limit int, fil
 			entries2[i] = r.entry
 			scores[i] = r.score
 		}
-		newEntries, newScores := e.rerankTop(question, entries2, scores, limit)
+		newEntries, newScores := e.rerankTop(ctx, question, entries2, scores, limit)
 		results = make([]rankedEntry, len(newEntries))
 		for i := range newEntries {
 			results[i] = rankedEntry{entry: newEntries[i], score: newScores[i]}
@@ -527,7 +536,7 @@ func (e *Engine) SearchBM25(ctx context.Context, question string, limit int, fil
 		limit = 8
 	}
 
-	bm25QueryStr := e.bm25Query(question)
+	bm25QueryStr := e.bm25Query(ctx, question)
 	queryTerms, err := retrieval.QueryTerms(bm25QueryStr)
 	if err != nil {
 		return nil, fmt.Errorf("search bm25: %w", err)
@@ -617,7 +626,7 @@ func (e *Engine) HybridSearch(ctx context.Context, question string, limit int, f
 	log.Debugf("HybridSearch: budget=%s bm25N=%d vecBeam=%d rerankN=%d return=%d",
 		retrievalBudgetLabel(qf), bm25N, vecBeam, rerankN, budgetReturn)
 
-	bm25QueryStr := e.bm25Query(question)
+	bm25QueryStr := e.bm25Query(ctx, question)
 	vectorQueryStr := e.vectorQuery(question)
 
 	queryTerms, err := retrieval.QueryTerms(bm25QueryStr)
@@ -627,7 +636,7 @@ func (e *Engine) HybridSearch(ctx context.Context, question string, limit int, f
 
 	// Check query cache.
 	if e.cacheEnabled() && limit > 0 {
-		qhash := cacheQueryHash(question, "hybrid", limit, filter)
+		qhash := cacheQueryHash(question, "hybrid:"+knowledge.EmbeddingIdentity(e.embedder), limit, filter)
 		ckey := cacheQueryKey(e.kbName, qhash)
 		if raw, cerr := e.cacheClient.Get(ctx, ckey); cerr == nil && raw != nil {
 			var cachedHits []knowledge.SearchHit
@@ -871,7 +880,7 @@ func (e *Engine) HybridSearch(ctx context.Context, question string, limit int, f
 			rentries[i] = r.entry
 			rscores[i] = r.rrfScore
 		}
-		newEntries, newScores := e.rerankTop(question, rentries, rscores, limit)
+		newEntries, newScores := e.rerankTop(ctx, question, rentries, rscores, limit)
 		results = make([]hybridRanked, len(newEntries))
 		for i := range newEntries {
 			results[i] = hybridRanked{entry: newEntries[i], rrfScore: newScores[i]}
@@ -974,7 +983,7 @@ func (e *Engine) HybridSearch(ctx context.Context, question string, limit int, f
 	}
 
 	if e.cacheEnabled() && limit > 0 && len(hits) > 0 {
-		qhash := cacheQueryHash(question, "hybrid", limit, filter)
+		qhash := cacheQueryHash(question, "hybrid:"+knowledge.EmbeddingIdentity(e.embedder), limit, filter)
 		ckey := cacheQueryKey(e.kbName, qhash)
 		if raw, jerr := json.Marshal(hits); jerr == nil {
 			if setErr := e.cacheClient.Set(ctx, ckey, raw, e.queryCacheTTL); setErr != nil {

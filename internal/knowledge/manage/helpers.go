@@ -49,7 +49,50 @@ func writeNDJSONLine(w http.ResponseWriter, flusher http.Flusher, v any) {
 // ── Upload helpers ──
 
 // saveFile saves an uploaded reader to a temp file and indexes it via the store.
-func saveFile(svc knowledge.ManageService, src io.Reader, filename string) (knowledge.DocumentMeta, error) {
+const (
+	maxFilesPerUpload = 16
+	uploadDeadline    = 3 * time.Minute
+)
+
+func (srv *Server) admitUpload(w http.ResponseWriter) (func(), bool) {
+	if srv.uploadCtx.Err() == nil {
+		select {
+		case srv.uploads <- struct{}{}:
+			return func() { <-srv.uploads }, true
+		default:
+		}
+	}
+	w.Header().Set("Retry-After", "5")
+	writeError(w, http.StatusServiceUnavailable, "the upload service is busy; retry shortly")
+	return nil, false
+}
+
+func (srv *Server) waitForUploads(ctx context.Context) {
+	acquired := 0
+	defer func() {
+		for range acquired {
+			<-srv.uploads
+		}
+	}()
+	for acquired < cap(srv.uploads) {
+		select {
+		case srv.uploads <- struct{}{}:
+			acquired++
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (srv *Server) uploadLimit() int64 {
+	size := min(500, max(1, srv.Service().GetUploadMaxSizeMB()))
+	if cfg := srv.Config(); cfg != nil && cfg.Production {
+		size = min(size, 32)
+	}
+	return int64(size) << 20
+}
+
+func saveFile(ctx context.Context, svc knowledge.ManageService, src io.Reader, filename, replaces string) (knowledge.DocumentMeta, error) {
 	tmpDir, err := os.MkdirTemp("", "knowledge-upload-*")
 	if err != nil {
 		return knowledge.DocumentMeta{}, fmt.Errorf("create temp dir: %w", err)
@@ -66,9 +109,33 @@ func saveFile(svc knowledge.ManageService, src io.Reader, filename string) (know
 		dst.Close()
 		return knowledge.DocumentMeta{}, fmt.Errorf("copy upload: %w", err)
 	}
-	dst.Close()
+	if err := dst.Close(); err != nil {
+		return knowledge.DocumentMeta{}, err
+	}
 
-	return svc.UploadDocument(tmpPath)
+	if replaces != "" {
+		editor, ok := svc.(interface {
+			ReplaceDocumentContext(context.Context, string, string) (knowledge.DocumentMeta, error)
+		})
+		if !ok {
+			return knowledge.DocumentMeta{}, fmt.Errorf("transactional document replacement is unavailable")
+		}
+		return editor.ReplaceDocumentContext(ctx, replaces, tmpPath)
+	}
+
+	return uploadFile(ctx, svc, tmpPath, nil)
+}
+
+func uploadFile(ctx context.Context, svc knowledge.ManageService, path string, progress knowledge.ProgressFunc) (knowledge.DocumentMeta, error) {
+	if scoped, ok := svc.(interface {
+		UploadDocumentContext(context.Context, string, knowledge.ProgressFunc) (knowledge.DocumentMeta, error)
+	}); ok {
+		return scoped.UploadDocumentContext(ctx, path, progress)
+	}
+	if progress != nil {
+		return svc.UploadDocumentWithProgress(path, progress)
+	}
+	return svc.UploadDocument(path)
 }
 
 // ── Model probe helpers ──

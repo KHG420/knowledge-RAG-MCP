@@ -1,0 +1,37 @@
+services:
+  knowledge:
+    build:
+      context: .
+      args:
+        REVISION: ${KNOWLEDGE_MCP_REVISION:-development}
+    environment:
+      KNOWLEDGE_MCP_PRODUCTION: "true"
+      KNOWLEDGE_MCP_DATA_DIR: /var/lib/knowledge-mcp
+      KNOWLEDGE_MCP_LOG_FILE: /var/lib/knowledge-mcp/knowledge-mcp.log
+      KNOWLEDGE_MCP_API_TOKEN: ${KNOWLEDGE_MCP_API_TOKEN:?set the administration credential}
+      KNOWLEDGE_MCP_READER_GRANTS: ${KNOWLEDGE_MCP_READER_GRANTS:?set the scoped read credentials}
+      KNOWLEDGE_MCP_UPLOAD_MAX_SIZE_MB: "32"
+      KNOWLEDGE_MCP_SERVE_BASE_URL: https://knowledge.oceanpitech.com
+      MYSQL_DSN: ${MYSQL_DSN:?set the dedicated knowledge base MySQL connection}
+      EMBED_API_ENDPOINT: ${EMBED_API_ENDPOINT:-}
+      EMBED_API_KEY: ${EMBED_API_KEY:-}
+      EMBED_MODEL: ${EMBED_MODEL:-bge-m3}
+      EMBED_REVISION: ${EMBED_REVISION:-}
+      MINERU_ENABLED: "false"
+    volumes:
+      - knowledge_data:/var/lib/knowledge-mcp
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "4", "http://127.0.0.1:8086/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    pids_limit: 160
+    mem_limit: 1g
+    cpus: 2.0
+
+volumes:
+  knowledge_data:

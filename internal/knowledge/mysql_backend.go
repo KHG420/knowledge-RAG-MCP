@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -18,9 +19,31 @@ import (
 // MySQLBackend implements StorageBackend using a MySQL-compatible database.
 // All document data (metadata, chunks, indices) is stored in relational tables.
 type MySQLBackend struct {
-	db *sql.DB
+	db  *sql.DB
+	tx  *sql.Tx
+	ctx context.Context
 	// Connection parameters (kept for reconnection if needed)
 	dsn string
+}
+
+func (mb *MySQLBackend) exec(query string, args ...any) (sql.Result, error) {
+	if mb.tx != nil {
+		return mb.tx.ExecContext(mb.ctx, query, args...)
+	}
+	return mb.db.Exec(query, args...)
+}
+
+func (mb *MySQLBackend) transact(ctx context.Context, change func(*MySQLBackend) error) error {
+	tx, err := mb.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	scoped := &MySQLBackend{db: mb.db, tx: tx, ctx: ctx}
+	if err := change(scoped); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // MySQLBackendConfig holds the parameters for creating a new MySQLBackend.
@@ -76,7 +99,20 @@ func (cfg MySQLBackendConfig) dsn() string {
 // NewMySQLBackend creates a MySQLBackend and connects to the database.
 // The connection is tested immediately; if it fails, an error is returned.
 func NewMySQLBackend(cfg MySQLBackendConfig) (*MySQLBackend, error) {
-	dsn := cfg.dsn()
+	params, err := mysql.ParseDSN(cfg.dsn())
+	if err != nil {
+		return nil, errors.New("invalid MySQL connection configuration")
+	}
+	if params.Timeout <= 0 {
+		params.Timeout = 5 * time.Second
+	}
+	if params.ReadTimeout <= 0 {
+		params.ReadTimeout = 30 * time.Second
+	}
+	if params.WriteTimeout <= 0 {
+		params.WriteTimeout = 30 * time.Second
+	}
+	dsn := params.FormatDSN()
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("mysql open: %w", err)
@@ -86,7 +122,9 @@ func NewMySQLBackend(cfg MySQLBackendConfig) (*MySQLBackend, error) {
 	db.SetConnMaxLifetime(5 * time.Minute)
 	db.SetConnMaxIdleTime(2 * time.Minute)
 
-	if err := db.Ping(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("mysql ping: %w", err)
 	}
@@ -256,7 +294,7 @@ func (mb *MySQLBackend) ListKBs() ([]KBInfo, error) {
 }
 
 func (mb *MySQLBackend) CreateKB(name, description string) error {
-	_, err := mb.db.Exec(
+	_, err := mb.exec(
 		"INSERT INTO knowledge_bases (name, description) VALUES (?, ?) ON DUPLICATE KEY UPDATE description=VALUES(description)",
 		name, description)
 	if err != nil {
@@ -266,20 +304,23 @@ func (mb *MySQLBackend) CreateKB(name, description string) error {
 }
 
 func (mb *MySQLBackend) DeleteKB(name string) error {
-	// CASCADE should handle related rows, but we clean up explicitly for safety.
-	_, _ = mb.db.Exec("DELETE FROM list_snapshots WHERE kb_name = ?", name)
-	_, _ = mb.db.Exec("DELETE FROM inverted_index WHERE kb_name = ?", name)
-	_, _ = mb.db.Exec("DELETE FROM chunks_index WHERE kb_name = ?", name)
-	_, _ = mb.db.Exec("DELETE FROM section_chunks WHERE kb_name = ?", name)
-	_, _ = mb.db.Exec("DELETE FROM chunks WHERE kb_name = ?", name)
-	_, _ = mb.db.Exec("DELETE FROM manifests WHERE kb_name = ?", name)
-	_, _ = mb.db.Exec("DELETE FROM task_records WHERE kb_name = ?", name)
-	_, _ = mb.db.Exec("DELETE FROM documents WHERE kb_name = ?", name)
-	_, err := mb.db.Exec("DELETE FROM knowledge_bases WHERE name = ?", name)
-	if err != nil {
-		return fmt.Errorf("delete KB: %w", err)
-	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return mb.transact(ctx, func(tx *MySQLBackend) error {
+		if err := tx.lockLibrary(name); err == sql.ErrNoRows {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		for _, table := range []string{"list_snapshots", "inverted_index", "chunks_index", "section_chunks",
+			"chunks", "manifests", "task_records", "documents"} {
+			if _, err := tx.exec("DELETE FROM "+table+" WHERE kb_name = ?", name); err != nil {
+				return fmt.Errorf("delete library rows in %s: %w", table, err)
+			}
+		}
+		_, err := tx.exec("DELETE FROM knowledge_bases WHERE name = ?", name)
+		return err
+	})
 }
 
 // ── Document metadata ─────────────────────────────────────────────────────────
@@ -332,7 +373,7 @@ func (mb *MySQLBackend) WriteMeta(kbName, slug string, meta *DocumentMeta) error
 			tagsJSON = string(data)
 		}
 	}
-	_, err := mb.db.Exec(
+	_, err := mb.exec(
 		`INSERT INTO documents (kb_name, slug, original_name, source_type, added_at, chunk_count, total_chars,
 		                       title, authors, abstract, is_paper, tags)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -382,19 +423,16 @@ func (mb *MySQLBackend) ListDocSlugs(kbName string) ([]string, error) {
 }
 
 func (mb *MySQLBackend) RemoveDocument(kbName, slug string) error {
-	// Clean up all related rows. There are no foreign-key constraints
-	// (the tables may be used without InnoDB), so we delete explicitly.
-	_, _ = mb.db.Exec("DELETE FROM task_records WHERE kb_name = ? AND slug = ?", kbName, slug)
-	_, _ = mb.db.Exec("DELETE FROM manifests WHERE kb_name = ? AND slug = ?", kbName, slug)
-	_, _ = mb.db.Exec("DELETE FROM inverted_index WHERE kb_name = ? AND doc_slug = ?", kbName, slug)
-	_, _ = mb.db.Exec("DELETE FROM chunks_index WHERE kb_name = ? AND doc_slug = ?", kbName, slug)
-	_, _ = mb.db.Exec("DELETE FROM section_chunks WHERE kb_name = ? AND doc_slug = ?", kbName, slug)
-	_, _ = mb.db.Exec("DELETE FROM chunks WHERE kb_name = ? AND doc_slug = ?", kbName, slug)
-	_, err := mb.db.Exec("DELETE FROM documents WHERE kb_name = ? AND slug = ?", kbName, slug)
-	if err != nil {
-		return fmt.Errorf("remove document %q: %w", slug, err)
-	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return mb.transact(ctx, func(tx *MySQLBackend) error {
+		if err := tx.lockLibrary(kbName); err == sql.ErrNoRows {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		return tx.removeDocumentRows(kbName, slug)
+	})
 }
 
 // ── Chunks ────────────────────────────────────────────────────────────────────
@@ -415,7 +453,7 @@ func (mb *MySQLBackend) ReadChunk(kbName, slug, chunkID string) (string, error) 
 }
 
 func (mb *MySQLBackend) WriteChunk(kbName, slug, chunkID, content string) error {
-	_, err := mb.db.Exec(
+	_, err := mb.exec(
 		"INSERT INTO chunks (kb_name, doc_slug, chunk_id, content) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE content=VALUES(content)",
 		kbName, slug, chunkID, content,
 	)
@@ -474,7 +512,7 @@ func (mb *MySQLBackend) ReadSectionChunk(kbName, slug, sectionID string) (string
 }
 
 func (mb *MySQLBackend) WriteSectionChunk(kbName, slug, sectionID, content string) error {
-	_, err := mb.db.Exec(
+	_, err := mb.exec(
 		"INSERT INTO section_chunks (kb_name, doc_slug, section_id, content) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE content=VALUES(content)",
 		kbName, slug, sectionID, content,
 	)
@@ -548,7 +586,7 @@ func (mb *MySQLBackend) WriteChunksIndex(kbName, slug string, index *ChunksIndex
 	}
 	index.Checksum = cs
 
-	_, err = mb.db.Exec(
+	_, err = mb.exec(
 		"INSERT INTO chunks_index (kb_name, doc_slug, index_data, checksum) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE index_data=VALUES(index_data), checksum=VALUES(checksum)",
 		kbName, slug, string(data), cs,
 	)
@@ -654,7 +692,7 @@ func (mb *MySQLBackend) UpsertInvertedEntries(kbName string, entries []InvertedE
 // ── Raw text & source ─────────────────────────────────────────────────────────
 
 func (mb *MySQLBackend) WriteRawText(kbName, slug, text string) error {
-	_, err := mb.db.Exec(
+	_, err := mb.exec(
 		"UPDATE documents SET raw_text = ? WHERE kb_name = ? AND slug = ?",
 		text, kbName, slug,
 	)
@@ -665,7 +703,7 @@ func (mb *MySQLBackend) WriteRawText(kbName, slug, text string) error {
 }
 
 func (mb *MySQLBackend) WriteSource(kbName, slug string, data []byte, ext string) error {
-	_, err := mb.db.Exec(
+	_, err := mb.exec(
 		"UPDATE documents SET source_data = ?, source_ext = ? WHERE kb_name = ? AND slug = ?",
 		data, ext, kbName, slug,
 	)
@@ -742,7 +780,7 @@ func (mb *MySQLBackend) ReadIndex(kbName string) (string, error) {
 }
 
 func (mb *MySQLBackend) WriteIndex(kbName, content string) error {
-	_, err := mb.db.Exec(
+	_, err := mb.exec(
 		"INSERT INTO knowledge_bases (name, description, index_content) VALUES (?, '', ?) ON DUPLICATE KEY UPDATE index_content=VALUES(index_content)",
 		kbName, content,
 	)
@@ -855,7 +893,7 @@ func (mb *MySQLBackend) WriteManifest(kbName, slug string, manifest *ChunkManife
 	if err != nil {
 		return fmt.Errorf("marshal manifest: %w", err)
 	}
-	_, err = mb.db.Exec(
+	_, err = mb.exec(
 		`INSERT INTO manifests (kb_name, slug, manifest_json, updated_at)
 		 VALUES (?, ?, ?, NOW())
 		 ON DUPLICATE KEY UPDATE manifest_json = VALUES(manifest_json), updated_at = NOW()`,

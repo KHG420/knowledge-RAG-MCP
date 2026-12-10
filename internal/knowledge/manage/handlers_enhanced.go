@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,24 +27,7 @@ import (
 
 // handleHealth returns a simple health check response with uptime and version info.
 func (srv *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	result := map[string]any{
-		"status":  "ok",
-		"version": "1.0.0",
-	}
-
-	// Report MySQL backend connectivity if available.
-	if mb, ok := srv.Backend().(*knowledge.MySQLBackend); ok {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		defer cancel()
-		if err := mb.Health(ctx); err != nil {
-			result["mysql"] = map[string]any{"status": "unhealthy", "error": err.Error()}
-			result["status"] = "degraded"
-		} else {
-			result["mysql"] = map[string]any{"status": "healthy"}
-		}
-	}
-
-	writeJSON(w, http.StatusOK, result)
+	knowledge.Health(w, r, srv.Backend())
 }
 
 // ── GPU Scheduler status ────────────────────────────────────────────────────
@@ -536,6 +520,13 @@ func (srv *Server) handleSearchConsole(w http.ResponseWriter, r *http.Request) {
 
 // handleDocReplace replaces an existing document with a new file.
 func (srv *Server) handleDocReplace(w http.ResponseWriter, r *http.Request) {
+	release, ok := srv.admitUpload(w)
+	if !ok {
+		return
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(r.Context(), uploadDeadline)
+	defer cancel()
 	log := srv.Logger().WithModule("manage")
 	slug := r.PathValue("slug")
 	if slug == "" {
@@ -560,14 +551,14 @@ func (srv *Server) handleDocReplace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	maxSize := int64(svc.GetUploadMaxSizeMB()) << 20
-	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
+	r.Body = http.MaxBytesReader(w, r.Body, srv.uploadLimit())
 
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		log.Errorf("DocReplace: parse multipart form failed: %v", err)
 		writeError(w, http.StatusBadRequest, "failed to parse form: "+err.Error())
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -576,11 +567,28 @@ func (srv *Server) handleDocReplace(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
+	if _, mysql := srv.Backend().(*knowledge.MySQLBackend); mysql {
+		meta, err := saveFile(ctx, svc, file, header.Filename, slug)
+		if errors.Is(err, knowledge.ErrPublicationConflict) {
+			writeError(w, http.StatusConflict, "the document changed; reload before replacing it")
+			return
+		}
+		if err != nil {
+			log.Errorf("DocReplace: publication failed: %v", err)
+			writeError(w, http.StatusInternalServerError, "the replacement could not be published")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"message": "document replaced", "oldSlug": slug, "newSlug": meta.Slug, "name": meta.OriginalName,
+		})
+		return
+	}
+
 	// Upload the new file BEFORE removing the old document. A failed
 	// replacement must leave the original metadata, source, chunks and search
 	// results intact; the old slug is only removed once the new content is
 	// fully persisted.
-	meta, err := saveFile(svc, file, header.Filename)
+	meta, err := saveFile(ctx, svc, file, header.Filename, "")
 	if err != nil {
 		// Best-effort cleanup of a partially created replacement. The
 		// generated slug is removed only when it is available and distinct
@@ -788,238 +796,64 @@ func writeZipEntry(zw *zip.Writer, name string, data []byte) {
 
 // ── Knowledge base import ───────────────────────────────────────────────────
 
-// handleKBImport imports a knowledge base from a ZIP file.
+// handleKBImport validates a bounded archive before opening a database transaction.
 func (srv *Server) handleKBImport(w http.ResponseWriter, r *http.Request) {
-	log := srv.Logger().WithModule("manage")
-
 	name := r.URL.Query().Get("name")
-	if name == "" {
-		writeError(w, http.StatusBadRequest, "name is required")
+	if name == "" || srv.Service().ValidateComponent(name) != nil {
+		writeError(w, http.StatusBadRequest, "a valid knowledge base name is required")
 		return
 	}
-	if err := srv.Service().ValidateComponent(name); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid name: "+err.Error())
+	release, accepted := srv.admitUpload(w)
+	if !accepted {
 		return
 	}
-
-	svc := srv.Service()
-	maxSize := int64(svc.GetUploadMaxSizeMB()) << 20
-	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
-
+	defer release()
+	r.Body = http.MaxBytesReader(w, r.Body, min(srv.uploadLimit(), maxArchiveBytes))
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "failed to read body: "+err.Error())
+		var limit *http.MaxBytesError
+		if errors.As(err, &limit) {
+			writeError(w, http.StatusRequestEntityTooLarge, "archive exceeds the upload limit")
+		} else {
+			writeError(w, http.StatusBadRequest, "archive could not be read")
+		}
 		return
 	}
 
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid zip file: "+err.Error())
+		writeError(w, http.StatusBadRequest, "invalid ZIP archive")
 		return
 	}
-
-	mb, ok := srv.Backend().(*knowledge.MySQLBackend)
+	backend, ok := srv.Backend().(*knowledge.MySQLBackend)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "import requires MySQL backend")
 		return
 	}
-	importMySQLKB(mb, name, zr, w, log)
-}
-
-// importMySQLKB imports a zip into a MySQL-backed KB.
-func importMySQLKB(mb *knowledge.MySQLBackend, name string, zr *zip.Reader, w http.ResponseWriter, log *logging.Logger) {
-	// Collect files by path.
-	files := make(map[string]*zip.File)
-	slugs := make(map[string]bool)
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		files[f.Name] = f
-
-		// Detect document slugs (top-level directories containing a meta.json).
-		parts := strings.SplitN(f.Name, "/", 2)
-		if len(parts) == 2 {
-			slug := parts[0]
-			if strings.HasSuffix(f.Name, "/meta.json") {
-				slugs[slug] = true
-			}
-		}
+	ctx, cancel := context.WithTimeout(r.Context(), uploadDeadline)
+	defer cancel()
+	archive, err := decodePublicationArchive(ctx, reader)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
-
-	// ── Create KB ──
-	desc := ""
-	if f, ok := files["kb.json"]; ok {
-		if data := readZipFile(f); data != nil {
-			var kbMeta struct {
-				Description string `json:"description"`
-			}
-			if json.Unmarshal(data, &kbMeta) == nil {
-				desc = kbMeta.Description
-			}
-		}
+	err = backend.PublishArchive(ctx, name, archive.description, archive.index, archive.documents)
+	if errors.Is(err, knowledge.ErrPublicationConflict) {
+		writeError(w, http.StatusConflict, "archive contains an existing document")
+		return
 	}
-	if err := mb.CreateKB(name, desc); err != nil {
-		log.Errorf("KBImport MySQL: create KB %q: %v", name, err)
+	if err != nil {
+		srv.Logger().Errorf("publish knowledge archive: %v", err)
+		writeError(w, http.StatusInternalServerError, "archive could not be published")
+		return
 	}
-
-	// ── INDEX.md ──
-	if f, ok := files["INDEX.md"]; ok {
-		if data := readZipFile(f); data != nil {
-			mb.WriteIndex(name, string(data))
-		}
+	if store, ok := srv.Service().WithKBService(name).(*knowledge.Store); ok {
+		store.InvalidateDoc(archive.documents[0].Meta.Slug)
+		store.InvalidateKBList()
 	}
-
-	// ── INVERTED.gob ──
-	if f, ok := files["INVERTED.gob"]; ok {
-		if data := readZipFile(f); data != nil {
-			var idx knowledge.InvertedIndex
-			if gob.NewDecoder(bytes.NewReader(data)).Decode(&idx) == nil {
-				mb.WriteInvertedIndex(name, &idx)
-			}
-		}
-	}
-
-	// ── LIST_SNAPSHOT.json ──
-	if f, ok := files["LIST_SNAPSHOT.json"]; ok {
-		if data := readZipFile(f); data != nil {
-			var snapshot struct {
-				Documents []knowledge.DocumentMeta `json:"documents"`
-			}
-			if json.Unmarshal(data, &snapshot) == nil && len(snapshot.Documents) > 0 {
-				mb.WriteSnapshot(name, snapshot.Documents)
-			}
-		}
-	}
-
-	// ── Per-document imports ──
-	count := 0
-	for slug := range slugs {
-		count += importMySQLDoc(mb, name, slug, files, log)
-	}
-
-	log.Infof("KBImport MySQL: name=%q docs=%d", name, count)
-
 	writeJSON(w, http.StatusOK, map[string]any{
-		"message":   "knowledge base imported",
-		"name":      name,
-		"documents": count,
+		"message": "knowledge base imported", "name": name, "documents": len(archive.documents),
 	})
-}
-
-// importMySQLDoc imports all files for a single document from the zip into MySQL.
-func importMySQLDoc(mb *knowledge.MySQLBackend, kbName, slug string, files map[string]*zip.File, log *logging.Logger) int {
-	prefix := slug + "/"
-
-	// meta.json — required, use as signal the doc is complete.
-	metaData := readZipFile(files[prefix+"meta.json"])
-	if metaData == nil {
-		return 0
-	}
-	var meta knowledge.DocumentMeta
-	if err := json.Unmarshal(metaData, &meta); err != nil {
-		log.Warnf("KBImport: skip doc %q: bad meta.json: %v", slug, err)
-		return 0
-	}
-	meta.Slug = slug
-	if err := mb.WriteMeta(kbName, slug, &meta); err != nil {
-		log.Warnf("KBImport: write meta %q: %v", slug, err)
-	}
-
-	// chunks/{id}.md
-	for path, f := range files {
-		if !strings.HasPrefix(path, prefix+"chunks/") || strings.Contains(path, "/sections/") {
-			continue
-		}
-		name := strings.TrimPrefix(path, prefix+"chunks/")
-		if !strings.HasSuffix(name, ".md") {
-			continue
-		}
-		chunkID := strings.TrimSuffix(name, ".md")
-		if data := readZipFile(f); data != nil {
-			mb.WriteChunk(kbName, slug, chunkID, string(data))
-		}
-	}
-
-	// chunks/sections/{id}.md
-	for path, f := range files {
-		if !strings.HasPrefix(path, prefix+"chunks/sections/") {
-			continue
-		}
-		name := strings.TrimPrefix(path, prefix+"chunks/sections/")
-		if !strings.HasSuffix(name, ".md") {
-			continue
-		}
-		sectionID := strings.TrimSuffix(name, ".md")
-		if data := readZipFile(f); data != nil {
-			mb.WriteSectionChunk(kbName, slug, sectionID, string(data))
-		}
-	}
-
-	// CHUNKS.toml
-	if data := readZipFile(files[prefix+"CHUNKS.toml"]); data != nil {
-		var index knowledge.ChunksIndex
-		if _, err := toml.Decode(string(data), &index); err == nil {
-			mb.WriteChunksIndex(kbName, slug, &index)
-		}
-	}
-
-	// MANIFEST.json
-	if data := readZipFile(files[prefix+"MANIFEST.json"]); data != nil {
-		if manifest, err := knowledge.UnmarshalChunkManifest(data); err == nil {
-			mb.WriteManifest(kbName, slug, manifest)
-		}
-	}
-
-	// TASK.json
-	if data := readZipFile(files[prefix+"TASK.json"]); data != nil {
-		if task, err := knowledge.UnmarshalTaskRecord(data); err == nil {
-			mb.WriteTaskRecord(kbName, slug, task)
-		}
-	}
-
-	// document.md
-	if data := readZipFile(files[prefix+"document.md"]); data != nil {
-		mb.WriteRawText(kbName, slug, string(data))
-	}
-
-	// source{ext}
-	for path, f := range files {
-		if !strings.HasPrefix(path, prefix+"source") {
-			continue
-		}
-		name := strings.TrimPrefix(path, prefix)
-		if strings.HasPrefix(name, "source") && name != "source" {
-			ext := strings.TrimPrefix(name, "source")
-			if data := readZipFile(f); data != nil {
-				mb.WriteSource(kbName, slug, data, ext)
-			}
-			break
-		}
-	}
-	// source (no extension)
-	if data := readZipFile(files[prefix+"source"]); data != nil {
-		mb.WriteSource(kbName, slug, data, "")
-	}
-
-	return 1
-}
-
-// readZipFile reads the full content of a zip file entry, or returns nil.
-func readZipFile(f *zip.File) []byte {
-	if f == nil {
-		return nil
-	}
-	rc, err := f.Open()
-	if err != nil {
-		return nil
-	}
-	defer rc.Close()
-	data, err := io.ReadAll(rc)
-	if err != nil {
-		return nil
-	}
-	return data
 }
 
 // ── System info ─────────────────────────────────────────────────────────────

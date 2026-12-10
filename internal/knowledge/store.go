@@ -15,8 +15,8 @@ import (
 
 	"knowledge-mcp/internal/cache"
 	"knowledge-mcp/internal/config"
-	"knowledge-mcp/internal/logging"
 	"knowledge-mcp/internal/knowledge/search/retrieval"
+	"knowledge-mcp/internal/logging"
 )
 
 const maxTermsPerChunk = 50 // top-N frequent terms retained in CHUNKS.toml
@@ -39,13 +39,13 @@ func (vs *VectorIndexState) Cache() map[string]*HNSWIndex { return vs.cache }
 func (vs *VectorIndexState) SetCache(c map[string]*HNSWIndex) { vs.cache = c }
 
 // Lock acquires a read lock on the state.
-func (vs *VectorIndexState) Lock()   { vs.mu.RLock() }
+func (vs *VectorIndexState) Lock() { vs.mu.RLock() }
 
 // Unlock releases a read lock.
 func (vs *VectorIndexState) Unlock() { vs.mu.RUnlock() }
 
 // WLock acquires a write lock.
-func (vs *VectorIndexState) WLock()   { vs.mu.Lock() }
+func (vs *VectorIndexState) WLock() { vs.mu.Lock() }
 
 // WUnlock releases a write lock.
 func (vs *VectorIndexState) WUnlock() { vs.mu.Unlock() }
@@ -64,13 +64,13 @@ func (rs *RerankCacheState) Cache() map[string][]float64 { return rs.cache }
 func (rs *RerankCacheState) SetCache(c map[string][]float64) { rs.cache = c }
 
 // Lock acquires a read lock.
-func (rs *RerankCacheState) Lock()   { rs.mu.RLock() }
+func (rs *RerankCacheState) Lock() { rs.mu.RLock() }
 
 // Unlock releases a read lock.
 func (rs *RerankCacheState) Unlock() { rs.mu.RUnlock() }
 
 // WLock acquires a write lock.
-func (rs *RerankCacheState) WLock()   { rs.mu.Lock() }
+func (rs *RerankCacheState) WLock() { rs.mu.Lock() }
 
 // WUnlock releases a write lock.
 func (rs *RerankCacheState) WUnlock() { rs.mu.Unlock() }
@@ -79,9 +79,10 @@ func (rs *RerankCacheState) WUnlock() { rs.mu.Unlock() }
 // Use NewStoreWithBackend to create a Store with a MySQL backend.
 //
 // Store is a Facade that delegates to 6 sub-components (REFACTOR_PLAN Phase 3 ✅).
-//   Search   → searchEngine (Searcher)      Chunk I/O → chunkStore (ChunkStore) ✅
-//   Ingestion → ingestSvc (Ingester)         Dict      → dictSvc (DictService)  ✅
-//   KB admin  → kbAdmin (KBAdmin)            HTTP mgmt → manage.ManageServer
+//
+//	Search   → searchEngine (Searcher)      Chunk I/O → chunkStore (ChunkStore) ✅
+//	Ingestion → ingestSvc (Ingester)         Dict      → dictSvc (DictService)  ✅
+//	KB admin  → kbAdmin (KBAdmin)            HTTP mgmt → manage.ManageServer
 //
 // Store methods delegate to the sub-component engines when available (nil-safe),
 // with legacy backend paths as fallback. Chunk CRUD (16 methods) and dictionary
@@ -94,11 +95,11 @@ func (rs *RerankCacheState) WUnlock() { rs.mu.Unlock() }
 // Legacy search_*.go files can be deleted once all tests use engine-injected Stores.
 type Store struct {
 	// ── Sub-components (REFACTOR_PLAN Phase 3 extraction) ──
-	searchEngine Searcher       // retrieval core: BM25, vector, hybrid, rerank
-	chunkStore ChunkStore       // chunk I/O: CRUD, manifest, tombstone, staging
-	dictSvc  DictService          // dictionary: synonyms, mining, rewriting
-	ingestSvc Ingester            // document ingestion: parse, chunk, upload
-	kbAdmin  KBAdmin              // KB lifecycle: CRUD, routing, router-desc sync
+	searchEngine Searcher    // retrieval core: BM25, vector, hybrid, rerank
+	chunkStore   ChunkStore  // chunk I/O: CRUD, manifest, tombstone, staging
+	dictSvc      DictService // dictionary: synonyms, mining, rewriting
+	ingestSvc    Ingester    // document ingestion: parse, chunk, upload
+	kbAdmin      KBAdmin     // KB lifecycle: CRUD, routing, router-desc sync
 
 	// ── Storage ──
 	backend StorageBackend // pluggable storage (MySQLBackend)
@@ -173,9 +174,15 @@ type Store struct {
 // A default file-system directory is used for file-based artifacts like
 // VECTOR.gob and task persistence.
 func NewStoreWithBackend(backend StorageBackend) *Store {
+	return NewStoreWithBackendAt(backend, "")
+}
+
+func NewStoreWithBackendAt(backend StorageBackend, dataDir string) *Store {
 	s := defaultSettings()
-	homeDir, _ := os.UserHomeDir()
-	dataDir := filepath.Join(homeDir, "knowledge_base")
+	if dataDir == "" {
+		homeDir, _ := os.UserHomeDir()
+		dataDir = filepath.Join(homeDir, "knowledge_base")
+	}
 	tasksDir := filepath.Join(dataDir, "tasks")
 	st := &Store{
 		backend:       backend,
@@ -284,6 +291,9 @@ func (s *Store) VectorIndexRaw() interface{} { return s.vectorIndex }
 
 // ValidateComponent validates a path component name.
 func (s *Store) ValidateComponent(name string) error {
+	if name == "." {
+		return fmt.Errorf("invalid path component %q", name)
+	}
 	return validateComponent(name)
 }
 
@@ -355,8 +365,8 @@ func validateComponent(name string) error {
 	if strings.Contains(name, "..") {
 		return fmt.Errorf("invalid path component %q: must not contain '..'", name)
 	}
-	if filepath.IsAbs(name) {
-		return fmt.Errorf("invalid path component %q: must not be an absolute path", name)
+	if strings.ContainsAny(name, "/\\\x00") {
+		return fmt.Errorf("invalid path component %q", name)
 	}
 	return nil
 }
@@ -372,24 +382,22 @@ func (s *Store) WithKB(name string) *Store {
 	}
 	cp := *s
 	cp.kbName = name
+	cp.tombstoneManager = nil
 	if s.chunkStore != nil {
 		cp.chunkStore = s.chunkStore.WithKB(name)
 	}
 
 	// Check in-memory cache first to avoid repeated disk I/O.
-	foundCachedIndex := false
-	if s.vecState.Cache() != nil {
-		s.vecState.Lock()
-		if idx, ok := s.vecState.Cache()[name]; ok {
-			cp.vectorIndex = idx
-			foundCachedIndex = true
-		}
-		s.vecState.Unlock()
+	cp.vectorIndex = nil
+	s.vecState.Lock()
+	if idx := s.vecState.Cache()[name]; idx.SupportsEmbedder(cp.embedder) {
+		cp.vectorIndex = idx
 	}
+	s.vecState.Unlock()
 
 	// Try loading the persisted HNSW index for this KB.
 	// Each KB has its own VECTOR.gob; if present, use it.
-	if !foundCachedIndex {
+	if cp.vectorIndex == nil {
 		if idx, err := cp.loadVectorIndex(); err == nil && idx != nil {
 			cp.vectorIndex = idx
 		} else {
@@ -575,13 +583,13 @@ func (s *Store) SetCacheQueryTTL(d time.Duration) {
 }
 
 // SetCacheChunkTTL updates the chunk text cache TTL at runtime (hot-reloadable).
-func (s *Store) SetCacheChunkTTL(d time.Duration)  { s.chunkCacheTTL = d }
+func (s *Store) SetCacheChunkTTL(d time.Duration) { s.chunkCacheTTL = d }
 
 // SetCacheMetaTTL updates the metadata cache TTL at runtime (hot-reloadable).
-func (s *Store) SetCacheMetaTTL(d time.Duration)   { s.metaCacheTTL = d }
+func (s *Store) SetCacheMetaTTL(d time.Duration) { s.metaCacheTTL = d }
 
 // SetCacheIndexTTL updates the index cache TTL at runtime (hot-reloadable).
-func (s *Store) SetCacheIndexTTL(d time.Duration)  { s.indexCacheTTL = d }
+func (s *Store) SetCacheIndexTTL(d time.Duration) { s.indexCacheTTL = d }
 
 // SetCacheKBListTTL updates the KB list cache TTL at runtime (hot-reloadable).
 func (s *Store) SetCacheKBListTTL(d time.Duration) { s.kbListCacheTTL = d }
@@ -1390,6 +1398,19 @@ func (s *Store) BuildChunksIndex(slug string, chunks []ChunkWithMeta, sectionChu
 
 // from the chunk's SectionID field.
 func (s *Store) writeChunksIndexFromMetaWithSections(slug string, chunks []ChunkWithMeta, sectionChunks []ChunkWithMeta) error {
+	index := s.prepareChunksIndex(context.Background(), slug, chunks, sectionChunks)
+	cs, csErr := s.computeChunksChecksum(slug)
+	if csErr == nil {
+		index.Checksum = cs
+	}
+	if err := s.WriteChunksIndex(slug, index); err != nil {
+		return fmt.Errorf("write CHUNKS.toml: %w", err)
+	}
+	s.refreshPublishedVectors(slug, "", index)
+	return nil
+}
+
+func (s *Store) prepareChunksIndex(ctx context.Context, slug string, chunks, sectionChunks []ChunkWithMeta) *ChunksIndex {
 	index := &ChunksIndex{
 		Slug:       slug,
 		ChunkCount: len(chunks),
@@ -1411,7 +1432,7 @@ func (s *Store) writeChunksIndexFromMetaWithSections(slug string, chunks []Chunk
 			contents[i] = c.Content
 		}
 		var err error
-		vectors, err = s.embedder.Embed(context.Background(), contents)
+		vectors, err = s.embedder.Embed(ctx, contents)
 		if err != nil {
 			// Non-fatal: continue without vectors.
 			s.logger.Warnf("embed: embedding failed for %q: %v", slug, err)
@@ -1422,6 +1443,7 @@ func (s *Store) writeChunksIndexFromMetaWithSections(slug string, chunks []Chunk
 			// Embed succeeded: set dimension from the embedder (which may have
 			// auto-detected it from the API response), then validate vectors.
 			index.VectorDim = s.embedder.Dim()
+			index.EmbeddingID = EmbeddingIdentity(s.embedder)
 			if index.VectorDim <= 0 {
 				s.logger.Warnf("embed: embedding returned zero-dimension vectors for %q — disabling vectors", slug)
 				hasEmbedder = false
@@ -1448,7 +1470,7 @@ func (s *Store) writeChunksIndexFromMetaWithSections(slug string, chunks []Chunk
 		if c.SectionID != "" && sectionChunks != nil {
 			entry.SectionChunkID = c.SectionID
 		}
-		if hasEmbedder && i < len(vectors) && vectors[i] != nil {
+		if hasEmbedder && i < len(vectors) && len(vectors[i]) == index.VectorDim {
 			vec64 := make([]float64, len(vectors[i]))
 			for j, v := range vectors[i] {
 				vec64[j] = float64(v)
@@ -1457,27 +1479,22 @@ func (s *Store) writeChunksIndexFromMetaWithSections(slug string, chunks []Chunk
 		}
 		index.Chunks[i] = entry
 	}
-	cs, csErr := s.computeChunksChecksum(slug)
-	if csErr == nil {
-		index.Checksum = cs
+	return index
+}
+
+func (s *Store) refreshPublishedVectors(slug, replaces string, index *ChunksIndex) {
+	if replaces != "" {
+		s.removeDocFromVectorIndex(replaces)
 	}
-	if err := s.WriteChunksIndex(slug, index); err != nil {
-		return fmt.Errorf("write CHUNKS.toml: %w", err)
-	}
-	// Update the vector index incrementally (non-fatal).
-	// Ensure the vector index exists first — this may trigger a one-time build
-	// if this is the first document in the KB. After the incremental update,
-	// persist to disk so the index survives restarts.
-	if hasEmbedder {
+	if index.HasVectors {
 		s.ensureVectorIndexLocked()
 		s.updateVectorIndex(slug, index.Chunks)
-		if s.vectorIndex != nil {
-			if saveErr := s.saveVectorIndex(s.vectorIndex); saveErr != nil {
-				s.logger.WithModule("vector").Warnf("save vector index after update: %v", saveErr)
-			}
+	}
+	if s.vectorIndex != nil && (replaces != "" || index.HasVectors) {
+		if saveErr := s.saveVectorIndex(s.vectorIndex); saveErr != nil {
+			s.logger.WithModule("vector").Warnf("save vector index after update: %v", saveErr)
 		}
 	}
-	return nil
 }
 
 // ReadChunkContext reads a chunk identified by docSlug and chunkID, optionally
@@ -1651,9 +1668,10 @@ func (s *Store) EnsureVectorIndex() {
 // UploadDocumentWithProgress, writeChunksIndexFromMetaWithSections) must use
 // this version to avoid a recursive lock.
 func (s *Store) ensureVectorIndexLocked() {
-	if s.vectorIndex != nil {
+	if s.vectorIndex.SupportsEmbedder(s.embedder) {
 		return
 	}
+	s.vectorIndex = nil
 
 	log := s.logger.WithModule("vector")
 
@@ -1697,11 +1715,12 @@ func (s *Store) buildVectorIndexLocked() {
 	log.Infof("buildVectorIndex: scanning %d documents for vectors (dim=%d)...", len(slugs), dim)
 
 	idx := NewHNSWIndex(dim)
+	idx.embeddingID = EmbeddingIdentity(s.embedder)
 	added := 0
 	docsWithVectors := 0
 	for i, slug := range slugs {
 		index, idxErr := s.ReadChunksIndex(slug)
-		if idxErr != nil || index == nil {
+		if idxErr != nil || index == nil || index.EmbeddingID != idx.embeddingID {
 			continue
 		}
 		docAdded := 0
@@ -1732,8 +1751,11 @@ func (s *Store) buildVectorIndexLocked() {
 	}
 
 	// Update the in-memory vector index cache so future WithKB calls get the rebuilt index.
-	if s.vecState.cache != nil && s.kbName != "" {
+	if s.kbName != "" {
 		s.vecState.mu.Lock()
+		if s.vecState.cache == nil {
+			s.vecState.cache = make(map[string]*HNSWIndex)
+		}
 		s.vecState.cache[s.kbName] = idx
 		s.vecState.mu.Unlock()
 	}
@@ -1832,6 +1854,9 @@ func (s *Store) loadVectorIndex() (*HNSWIndex, error) {
 		return nil, err
 	}
 	if idx != nil {
+		if !idx.SupportsEmbedder(s.embedder) {
+			return nil, nil
+		}
 		s.logger.WithModule("vector").Debugf("loadVectorIndex: path=%s vectors=%d dim=%d", p, idx.Len(), idx.Dim())
 	}
 	return idx, nil
@@ -1988,8 +2013,16 @@ func (s *Store) ReEmbedMissingVectors(ctx context.Context, slug string, progress
 
 	log := s.logger.WithModule("vector-rebuild")
 
-	if s.embedder == nil || s.embedder.Dim() <= 0 {
+	if s.embedder == nil {
 		return nil, fmt.Errorf("embedder not configured")
+	}
+	if s.embedder.Dim() <= 0 {
+		if _, err := s.embedder.Embed(ctx, []string{"embedding dimension check"}); err != nil {
+			return nil, fmt.Errorf("detect embedding dimension: %w", err)
+		}
+		if s.embedder.Dim() <= 0 {
+			return nil, fmt.Errorf("embedding service returned no dimension")
+		}
 	}
 
 	var slugs []string
@@ -2005,6 +2038,7 @@ func (s *Store) ReEmbedMissingVectors(ctx context.Context, slug string, progress
 
 	result := &RebuildResult{}
 	dim := s.embedder.Dim()
+	embeddingID := EmbeddingIdentity(s.embedder)
 
 	for si, slug := range slugs {
 		select {
@@ -2033,13 +2067,12 @@ func (s *Store) ReEmbedMissingVectors(ctx context.Context, slug string, progress
 		}
 		var jobs []job
 		for i, e := range index.Chunks {
-			if len(e.Vector) == dim {
+			if index.EmbeddingID == embeddingID && len(e.Vector) == dim {
 				continue // already has a valid vector
 			}
 			text, readErr := s.backend.ReadChunk(s.kbName, slug, e.ID)
 			if readErr != nil {
-				log.Warnf("skip chunk %q/%q: %v", slug, e.ID, readErr)
-				continue
+				return result, fmt.Errorf("read chunk %q/%q: %w", slug, e.ID, readErr)
 			}
 			jobs = append(jobs, job{idx: i, chunkID: e.ID, text: text})
 		}
@@ -2081,6 +2114,8 @@ func (s *Store) ReEmbedMissingVectors(ctx context.Context, slug string, progress
 					}
 					index.Chunks[j.idx].Vector = vec
 					embedded++
+				} else {
+					return result, fmt.Errorf("embedding dimension mismatch for %q/%q", slug, j.chunkID)
 				}
 			}
 
@@ -2092,10 +2127,12 @@ func (s *Store) ReEmbedMissingVectors(ctx context.Context, slug string, progress
 		if embedded > 0 {
 			index.HasVectors = true
 			index.VectorDim = dim
+			index.EmbeddingID = embeddingID
 
 			if err := s.backend.WriteChunksIndex(s.kbName, slug, index); err != nil {
 				return result, fmt.Errorf("write chunks_index for %q: %w", slug, err)
 			}
+			s.InvalidateDoc(slug)
 
 			result.DocsProcessed++
 			result.ChunksEmbedded += embedded

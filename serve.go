@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -18,6 +19,8 @@ import (
 	"knowledge-mcp/internal/knowledge/manage"
 	"knowledge-mcp/internal/logging"
 )
+
+const maxMCPRequestBytes = 1 << 20
 
 func streamableHTTPHandler(mcpServer *server.MCPServer, log *logging.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -45,7 +48,12 @@ func streamableHTTPHandler(mcpServer *server.MCPServer, log *logging.Logger) htt
 
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
-			http.Error(w, "failed to read body", http.StatusBadRequest)
+			var limit *http.MaxBytesError
+			if errors.As(err, &limit) {
+				http.Error(w, "MCP request is too large", http.StatusRequestEntityTooLarge)
+			} else {
+				http.Error(w, "failed to read body", http.StatusBadRequest)
+			}
 			return
 		}
 		_ = r.Body.Close()
@@ -75,7 +83,7 @@ func registerAllTools(s *server.MCPServer, store *knowledge.Store, logger *loggi
 // same port) and applies the configured API-token authentication to all of
 // them. When APIToken is empty, auth is disabled and behavior is unchanged.
 // The returned SSEServer is needed by the caller for graceful shutdown.
-func newMCPHandler(cfg *config.Config, mcpServer *server.MCPServer, log *logging.Logger) (http.Handler, *server.SSEServer) {
+func newMCPHandler(cfg *config.Config, mcpServer *server.MCPServer, log *logging.Logger, backend ...knowledge.StorageBackend) (http.Handler, *server.SSEServer) {
 	// Create the SSE server (legacy transport for backward compatibility).
 	sseServer := server.NewSSEServer(mcpServer)
 	if cfg.ServeBaseURL != "" {
@@ -83,17 +91,27 @@ func newMCPHandler(cfg *config.Config, mcpServer *server.MCPServer, log *logging
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/sse", sseServer)
-	mux.Handle("/message", sseServer)
+	scoped := cfg.Production || len(cfg.Readers) > 0
+	if !scoped {
+		mux.Handle("/sse", sseServer)
+		mux.Handle("/message", sseServer)
+	}
 	mux.HandleFunc("/mcp", streamableHTTPHandler(mcpServer, log))
+	if len(backend) != 0 {
+		mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+			knowledge.Health(w, r, backend[0])
+		})
+	}
 
 	// The API token protects the MCP transports exactly as it protects the
 	// management API. /mcp, /sse and /message all require the same bearer
 	// token when configured.
-	var handler http.Handler = mux
-	if cfg.APIToken != "" {
+	var handler http.Handler = http.MaxBytesHandler(mux, maxMCPRequestBytes)
+	if scoped {
+		handler = knowledge.ReaderAuthMiddleware(cfg.Readers, handler)
+	} else if cfg.APIToken != "" {
 		log.Infof("MCP endpoints require api_token bearer authentication")
-		handler = knowledge.AuthMiddleware(cfg.APIToken)(mux)
+		handler = knowledge.AuthMiddleware(cfg.APIToken)(handler)
 	} else {
 		log.Infof("api_token not set — MCP endpoints are open (local deployment only)")
 	}
@@ -115,12 +133,10 @@ func runServe(cfg *config.Config, store *knowledge.Store, logger *logging.Logger
 	registerAllTools(s, store, logger)
 
 	// Set up signal handling for graceful shutdown.
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
+	managementStopped := make(chan struct{})
 	if !mcpOnly {
 		// Start management UI in the background.
 		managePort := cfg.ManagePort
@@ -128,6 +144,7 @@ func runServe(cfg *config.Config, store *knowledge.Store, logger *logging.Logger
 			managePort = "8085"
 		}
 		go func() {
+			defer close(managementStopped)
 			log.Infof("management UI starting on %s", formatManageURL(managePort))
 			// Retry up to 3 times on startup failure (port may still be in TIME_WAIT).
 			var err error
@@ -149,19 +166,25 @@ func runServe(cfg *config.Config, store *knowledge.Store, logger *logging.Logger
 			}
 			log.Errorf("management UI failed to start on port %s after 3 attempts: %v", managePort, err)
 		}()
+	} else {
+		close(managementStopped)
 	}
 
 	servePort := cfg.ServePort
 	if servePort == "" {
 		servePort = "8086"
 	}
+	address := ":" + servePort
+	if !cfg.Production && cfg.APIToken == "" && len(cfg.Readers) == 0 {
+		address = net.JoinHostPort("127.0.0.1", servePort)
+	}
 
 	// Combined handler: SSE (legacy) + Streamable HTTP on the same port,
 	// protected by the API token when one is configured.
-	mcpHandler, sseServer := newMCPHandler(cfg, s, log)
+	mcpHandler, sseServer := newMCPHandler(cfg, s, log, store.Backend())
 
 	httpServer := &http.Server{
-		Addr:              ":" + servePort,
+		Addr:              address,
 		Handler:           mcpHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
@@ -171,10 +194,10 @@ func runServe(cfg *config.Config, store *knowledge.Store, logger *logging.Logger
 
 	httpServer.BaseContext = func(_ net.Listener) context.Context { return ctx }
 
+	mcpStopped := make(chan struct{})
 	go func() {
-		sig := <-sigChan
-		log.Infof("received signal %v, shutting down...", sig)
-		cancel()
+		defer close(mcpStopped)
+		<-ctx.Done()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shutdownCancel()
 		if err := sseServer.Shutdown(shutdownCtx); err != nil {
@@ -182,11 +205,16 @@ func runServe(cfg *config.Config, store *knowledge.Store, logger *logging.Logger
 		}
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
 			log.Errorf("HTTP server shutdown error: %v", err)
+			_ = httpServer.Close()
 		}
 	}()
 
 	log.Infof("MCP server starting on :%s (SSE + Streamable HTTP, mcpOnly=%v)", servePort, mcpOnly)
-	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	err := httpServer.ListenAndServe()
+	cancel()
+	<-mcpStopped
+	<-managementStopped
+	if err != nil && err != http.ErrServerClosed {
 		log.Errorf("HTTP server error: %v", err)
 		os.Exit(1)
 	}

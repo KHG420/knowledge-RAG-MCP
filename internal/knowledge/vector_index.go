@@ -3,9 +3,11 @@ package knowledge
 import (
 	"container/heap"
 	"encoding/gob"
+	"errors"
 	"math"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -65,10 +67,15 @@ type HNSWIndex struct {
 	mL             float64 // level normalisation factor: 1 / ln(M)
 
 	// Graph state.
-	nodes    map[string]*hnswNode
-	entryID  string // top-layer entry point
-	maxLevel int    // highest layer present
-	dim      int    // vector dimensionality
+	nodes       map[string]*hnswNode
+	entryID     string // top-layer entry point
+	maxLevel    int    // highest layer present
+	dim         int    // vector dimensionality
+	embeddingID string
+}
+
+func (idx *HNSWIndex) SupportsEmbedder(embedder Embedder) bool {
+	return idx != nil && idx.embeddingID == EmbeddingIdentity(embedder)
 }
 
 // hnswNode is one vertex in the HNSW graph.
@@ -574,6 +581,7 @@ type hnswIndexData struct {
 	EfConstruction int
 	EfSearch       int
 	Dim            int
+	EmbeddingID    string
 	EntryID        string
 	MaxLevel       int
 	Nodes          []hnswNodeData
@@ -589,6 +597,7 @@ func (idx *HNSWIndex) Save(path string) error {
 		EfConstruction: idx.efConstruction,
 		EfSearch:       idx.efSearch,
 		Dim:            idx.dim,
+		EmbeddingID:    idx.embeddingID,
 		EntryID:        idx.entryID,
 		MaxLevel:       idx.maxLevel,
 		Nodes:          make([]hnswNodeData, 0, len(idx.nodes)),
@@ -602,12 +611,19 @@ func (idx *HNSWIndex) Save(path string) error {
 		data.Nodes = append(data.Nodes, nd)
 	}
 
-	f, err := os.Create(path)
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".vector-*.gob")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return gob.NewEncoder(f).Encode(data)
+	defer os.Remove(f.Name())
+	encodeErr := gob.NewEncoder(f).Encode(data)
+	if err := errors.Join(encodeErr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // LoadHNSWIndex reads an HNSW index from a gob-encoded file. Returns nil if the
@@ -633,6 +649,7 @@ func LoadHNSWIndex(path string) (*HNSWIndex, error) {
 		efSearch:       data.EfSearch,
 		mL:             1.0 / math.Log(float64(data.M)),
 		dim:            data.Dim,
+		embeddingID:    data.EmbeddingID,
 		entryID:        data.EntryID,
 		maxLevel:       data.MaxLevel,
 		nodes:          make(map[string]*hnswNode, len(data.Nodes)),

@@ -1,6 +1,11 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,6 +24,7 @@ type Config struct {
 	DefaultKB                     string `toml:"default_kb"`
 	EmbedEndpoint                 string `toml:"embed_endpoint"`
 	EmbedModel                    string `toml:"embed_model"`
+	EmbedRevision                 string `toml:"embed_revision"`
 	EmbedDim                      int    `toml:"embed_dim"`
 	EmbedAPIKey                   string `toml:"embed_api_key"`
 	RerankEndpoint                string `toml:"rerank_endpoint"`
@@ -33,9 +39,9 @@ type Config struct {
 	GPUSchedulerDocParserSleepURL string `toml:"gpu_scheduler_doc_parser_sleep_url"`
 	MinerUEnabled                 bool   `toml:"mineru_enabled"`
 
-	// APIToken is an optional Bearer token for management API authentication.
-	// When empty, the management API is open (no auth required).
-	APIToken string `toml:"api_token"`
+	Production bool          `toml:"production"`
+	APIToken   string        `toml:"api_token"`
+	Readers    []ReaderGrant `toml:"readers"`
 
 	// DeepSeekEndpoint is the base URL for the DeepSeek LLM API, used for
 	// LLM-based query rewriting (LLMQueryRewriter). Defaults to the public
@@ -115,6 +121,13 @@ type Config struct {
 	ToolRemoveDesc       string `toml:"tool_remove_desc"`
 }
 
+// ReaderGrant maps a machine credential to the exact libraries it can read.
+// The service stores a SHA-256 digest instead of the bearer credential.
+type ReaderGrant struct {
+	TokenSHA256    string   `toml:"token_sha256" json:"token_sha256"`
+	KnowledgeBases []string `toml:"knowledge_bases" json:"knowledge_bases"`
+}
+
 // DefaultConfig returns a Config with sensible defaults.
 func DefaultConfig() *Config {
 	return &Config{
@@ -138,9 +151,9 @@ func DefaultConfig() *Config {
 		DocParserEndpoint:             "",
 		DocParserAPIKey:               "",
 		DocParserTimeout:              "600s",
-		DeepSeekEndpoint:             "https://api.deepseek.com/chat/completions",
-		DeepSeekAPIKey:               "",
-		DeepSeekModel:                "deepseek-v4-flash",
+		DeepSeekEndpoint:              "https://api.deepseek.com/chat/completions",
+		DeepSeekAPIKey:                "",
+		DeepSeekModel:                 "deepseek-v4-flash",
 		ManagePort:                    "8085",
 		ServePort:                     "8086",
 		ServeBaseURL:                  "",
@@ -217,12 +230,16 @@ func Save(path string, cfg *Config) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	f, err := os.Create(path)
+	f, err := os.CreateTemp(dir, ".knowledge-mcp-*.toml")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return toml.NewEncoder(f).Encode(cfg)
+	defer os.Remove(f.Name())
+	encodeErr := toml.NewEncoder(f).Encode(cfg)
+	if err := errors.Join(encodeErr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // LoadWithEnvFallback loads config from the given TOML path. If the file does
@@ -233,13 +250,18 @@ func LoadWithEnvFallback(path string) *Config {
 	if err == nil && cfg != nil {
 		return cfg
 	}
+	return loadEnv()
+}
 
+func loadEnv() *Config {
 	def := DefaultConfig()
 	return &Config{
+		APIToken:                      envOr("KNOWLEDGE_MCP_API_TOKEN", os.Getenv("API_TOKEN")),
 		DataDir:                       envOr("KNOWLEDGE_MCP_DATA_DIR", def.DataDir),
 		DefaultKB:                     envOr("KNOWLEDGE_MCP_DEFAULT_KB", def.DefaultKB),
 		EmbedEndpoint:                 envOr("EMBED_API_ENDPOINT", def.EmbedEndpoint),
 		EmbedModel:                    envOr("EMBED_MODEL", def.EmbedModel),
+		EmbedRevision:                 os.Getenv("EMBED_REVISION"),
 		EmbedDim:                      envIntOr("EMBED_DIM", def.EmbedDim),
 		EmbedAPIKey:                   envOr("EMBED_API_KEY", def.EmbedAPIKey),
 		RerankEndpoint:                envOr("RERANK_API_ENDPOINT", def.RerankEndpoint),
@@ -264,6 +286,7 @@ func LoadWithEnvFallback(path string) *Config {
 		ServeBaseURL:                  envOr("KNOWLEDGE_MCP_SERVE_BASE_URL", def.ServeBaseURL),
 		LogFile:                       envOr("KNOWLEDGE_MCP_LOG_FILE", def.LogFile),
 		LogLevel:                      envOr("KNOWLEDGE_MCP_LOG_LEVEL", def.LogLevel),
+		UploadMaxSizeMB:               envIntOr("KNOWLEDGE_MCP_UPLOAD_MAX_SIZE_MB", def.UploadMaxSizeMB),
 		MySQLDSN:                      envOr("MYSQL_DSN", ""),
 		MySQLUser:                     envOr("MYSQL_USER", ""),
 		MySQLPassword:                 os.Getenv("MYSQL_PASSWORD"),
@@ -284,6 +307,93 @@ func LoadWithEnvFallback(path string) *Config {
 		CacheIndexTTL:  envIntOr("CACHE_INDEX_TTL", def.CacheIndexTTL),
 		CacheKBListTTL: envIntOr("CACHE_KBLIST_TTL", def.CacheKBListTTL),
 	}
+}
+
+// LoadHTTP rejects malformed configuration. Deployment credentials and the
+// data directory can be supplied by the runtime even when TOML is present.
+func LoadHTTP(path string) (*Config, error) {
+	cfg, err := Load(path)
+	if err != nil {
+		return nil, fmt.Errorf("load configuration: %w", err)
+	}
+	if cfg == nil {
+		cfg = loadEnv()
+	}
+	if value, found := os.LookupEnv("KNOWLEDGE_MCP_PRODUCTION"); found {
+		production, err := strconv.ParseBool(value)
+		if err != nil {
+			return nil, errors.New("KNOWLEDGE_MCP_PRODUCTION must be a boolean")
+		}
+		cfg.Production = production
+	}
+	if token, found := os.LookupEnv("KNOWLEDGE_MCP_API_TOKEN"); found {
+		cfg.APIToken = token
+	} else if token, found := os.LookupEnv("API_TOKEN"); found {
+		cfg.APIToken = token
+	}
+	if value, found := os.LookupEnv("KNOWLEDGE_MCP_READER_GRANTS"); found {
+		if err := json.Unmarshal([]byte(value), &cfg.Readers); err != nil {
+			return nil, errors.New("KNOWLEDGE_MCP_READER_GRANTS must contain a JSON array of reader grants")
+		}
+	}
+	for _, setting := range []struct {
+		name string
+		dest *string
+	}{
+		{"MYSQL_DSN", &cfg.MySQLDSN},
+		{"EMBED_API_ENDPOINT", &cfg.EmbedEndpoint},
+		{"EMBED_API_KEY", &cfg.EmbedAPIKey},
+		{"EMBED_MODEL", &cfg.EmbedModel},
+		{"EMBED_REVISION", &cfg.EmbedRevision},
+	} {
+		if value, found := os.LookupEnv(setting.name); found {
+			*setting.dest = value
+		}
+	}
+	if value, found := os.LookupEnv("EMBED_DIM"); found {
+		dimension, err := strconv.Atoi(value)
+		if err != nil || dimension < 0 {
+			return nil, errors.New("EMBED_DIM must be a non-negative integer")
+		}
+		cfg.EmbedDim = dimension
+	}
+	cfg.DataDir = expandTilde(envOr("KNOWLEDGE_MCP_DATA_DIR", cfg.DataDir))
+	return cfg, nil
+}
+
+func (c *Config) ValidateHTTP(serveMCP, serveManagement bool) error {
+	if c.Production && serveManagement && strings.TrimSpace(c.APIToken) == "" {
+		return errors.New("production management requires KNOWLEDGE_MCP_API_TOKEN or api_token")
+	}
+	if c.Production && serveMCP && len(c.Readers) == 0 {
+		return errors.New("production MCP requires at least one scoped reader grant")
+	}
+	adminDigest := sha256.Sum256([]byte(c.APIToken))
+	seen := make(map[[sha256.Size]byte]struct{}, len(c.Readers))
+	for i, reader := range c.Readers {
+		digest, err := hex.DecodeString(reader.TokenSHA256)
+		if err != nil || len(digest) != sha256.Size {
+			return fmt.Errorf("reader grant %d requires a SHA-256 token digest", i+1)
+		}
+		key := [sha256.Size]byte(digest)
+		if key == adminDigest {
+			return fmt.Errorf("reader grant %d duplicates the management credential", i+1)
+		}
+		if _, found := seen[key]; found {
+			return fmt.Errorf("reader grant %d duplicates another reader credential", i+1)
+		}
+		seen[key] = struct{}{}
+		if len(reader.KnowledgeBases) == 0 {
+			return fmt.Errorf("reader grant %d requires a knowledge base scope", i+1)
+		}
+		for _, name := range reader.KnowledgeBases {
+			if strings.TrimSpace(name) == "" || len(name) > 255 || name == "." ||
+				strings.Contains(name, "..") || strings.ContainsAny(name, "/\\\x00") {
+				return fmt.Errorf("reader grant %d has an invalid knowledge base name", i+1)
+			}
+		}
+	}
+	return nil
 }
 
 func envOr(key, fallback string) string {

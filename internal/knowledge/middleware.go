@@ -1,9 +1,14 @@
 package knowledge
 
 import (
+	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"net/http"
 	"strings"
+
+	"knowledge-mcp/internal/config"
 )
 
 // CORSMiddleware wraps an http.Handler with permissive CORS headers suitable
@@ -21,6 +26,48 @@ func CORSMiddleware(next http.Handler) http.Handler {
 		}
 
 		next.ServeHTTP(w, r)
+	})
+}
+
+type libraryScopeKey struct{}
+
+// ReaderLibraries returns the authorized libraries for a scoped MCP request.
+// A nil scope belongs to the legacy local/stdio tools.
+func ReaderLibraries(ctx context.Context) []string {
+	libraries, _ := ctx.Value(libraryScopeKey{}).([]string)
+	return libraries
+}
+
+func ReaderAuthMiddleware(grants []config.ReaderGrant, next http.Handler) http.Handler {
+	type grant struct {
+		hash      [sha256.Size]byte
+		libraries []string
+	}
+	compiled := make([]grant, 0, len(grants))
+	for _, raw := range grants {
+		digest, err := hex.DecodeString(raw.TokenSHA256)
+		if err == nil && len(digest) == sha256.Size && len(raw.KnowledgeBases) > 0 {
+			compiled = append(compiled, grant{hash: [sha256.Size]byte(digest), libraries: raw.KnowledgeBases})
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if ok && token != "" {
+			digest := sha256.Sum256([]byte(token))
+			for _, allowed := range compiled {
+				if subtle.ConstantTimeCompare(digest[:], allowed.hash[:]) == 1 {
+					ctx := context.WithValue(r.Context(), libraryScopeKey{}, allowed.libraries)
+					next.ServeHTTP(w, r.WithContext(ctx))
+					return
+				}
+			}
+		}
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, "authentication required", http.StatusUnauthorized)
 	})
 }
 
@@ -69,4 +116,3 @@ func AuthMiddleware(apiToken string) func(http.Handler) http.Handler {
 		})
 	}
 }
-

@@ -75,12 +75,16 @@ func TestIngestResearchRead_MultilingualProvenance(t *testing.T) {
 	if hit.Document.ID == "" || hit.Location.ChunkID == "" {
 		t.Fatalf("hit is missing provenance: %+v", hit)
 	}
+	if hit.Document.Version == "" || !strings.Contains(hit.Content.Text, "damping") {
+		t.Fatalf("research did not return a usable, versioned passage: %+v", hit)
+	}
 
 	// MCP read using the provenance returned by research.
 	read := callTool(t, s, "knowledge_read", map[string]any{
 		"docSlug": hit.Document.ID,
 		"chunkID": hit.Location.ChunkID,
 		"kbName":  hit.KBName,
+		"version": hit.Document.Version,
 	})
 	if read.IsError {
 		t.Fatalf("read returned an MCP error: %s", resultText(t, read))
@@ -103,5 +107,14 @@ func TestIngestResearchRead_MultilingualProvenance(t *testing.T) {
 	}
 	if !strings.Contains(ev.Content, "damping") {
 		t.Fatalf("read content lost the multilingual source text: %q", ev.Content)
+	}
+	if err := store.WithKB("kb").RemoveDocumentTombstone(hit.Document.ID, 60, "withdrawn fixture"); err != nil {
+		t.Fatal(err)
+	}
+	read = callTool(t, s, "knowledge_read", map[string]any{
+		"docSlug": hit.Document.ID, "chunkID": hit.Location.ChunkID, "kbName": hit.KBName, "version": hit.Document.Version,
+	})
+	if !read.IsError {
+		t.Fatal("withdrawn passage was still available by citation")
 	}
 }

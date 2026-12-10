@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -26,13 +27,17 @@ func registerListKBs(s *server.MCPServer, store *knowledge.Store, logger *loggin
 			Name        string `json:"name"`
 			Description string `json:"description"`
 		}
-		entries := make([]kbEntry, len(kbs))
-		for i, kb := range kbs {
+		entries := make([]kbEntry, 0, len(kbs))
+		scope := knowledge.ReaderLibraries(ctx)
+		for _, kb := range kbs {
+			if scope != nil && !slices.Contains(scope, kb.Name) {
+				continue
+			}
 			desc := kb.Description
 			if desc == "" {
 				desc = "(no description)"
 			}
-			entries[i] = kbEntry{Name: kb.Name, Description: desc}
+			entries = append(entries, kbEntry{Name: kb.Name, Description: desc})
 		}
 		result := map[string]any{
 			"count":          len(entries),
