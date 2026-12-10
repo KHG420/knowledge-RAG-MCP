@@ -1,0 +1,193 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+x-model: &model
+  image: ${KNOWLEDGE_MODEL_IMAGE:?set the validated local Python runtime image}
+  pull_policy: never
+  user: "1000:1000"
+  init: true
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  devices: ["nvidia.com/gpu=0"]
+  networks: [backend]
+  logging: *logging
+  pids_limit: 192
+
+x-python-model-env: &python-model-env
+  HOME: /tmp
+  PYTHONPATH: /opt/host-python:/opt/runtime
+  PYTHONDONTWRITEBYTECODE: "1"
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  OMP_NUM_THREADS: "2"
+  MKL_NUM_THREADS: "2"
+
+services:
+  knowledge:
+    image: knowledge-rag/mcp:${KNOWLEDGE_RELEASE_SHA:?set the verified Git commit}
+    pull_policy: never
+    command: [serve, --config, /run/knowledge/knowledge-mcp.toml]
+    environment:
+      GPU_SCHEDULER_ALLOWED_ADDRESSES: ollama:11434,reranker:11435,docparser:8000
+      GPU_SCHEDULER_EMBEDDING_SLEEP_BODY: '{"model":"qwen3-embedding:q4_k_m","keep_alive":0}'
+      RERANK_BATCH_SIZE: "8"
+      GOMEMLIMIT: 800MiB
+    volumes:
+      - knowledge_data:/var/lib/knowledge-mcp
+      - ${KNOWLEDGE_ROOT}/secrets/knowledge-mcp.toml:/run/knowledge/knowledge-mcp.toml:ro
+    networks: [ingress, backend]
+    labels:
+      traefik.docker.network: dokploy-network
+    depends_on:
+      mariadb: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      ollama: {condition: service_healthy}
+      reranker: {condition: service_healthy}
+      docparser: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8086/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 25s
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 25s
+    pids_limit: 160
+    mem_limit: 1g
+    cpus: 2.0
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+
+  ollama:
+    <<: *model
+    entrypoint: [/opt/ollama/bin/ollama, serve]
+    environment:
+      HOME: /tmp
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_MODELS: /models
+      OLLAMA_KEEP_ALIVE: 60s
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_MAX_QUEUE: "8"
+      OLLAMA_CONTEXT_LENGTH: "4096"
+      OLLAMA_NOPRUNE: "true"
+      OLLAMA_NO_CLOUD: "true"
+    volumes:
+      - ${KNOWLEDGE_ROOT}/runtime/ollama:/opt/ollama:ro
+      - ${KNOWLEDGE_ROOT}/runtime/embedding-models:/models:ro
+    tmpfs: [/tmp:size=128m]
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:11434/api/tags', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    mem_limit: 4g
+    cpus: 2.0
+
+  reranker:
+    <<: *model
+    entrypoint: [python, /opt/runtime/reranker-server.py, "11435", 0.0.0.0]
+    environment:
+      <<: *python-model-env
+      RERANKER_AUTO_SLEEP_DELAY: "60"
+    volumes:
+      - ${KNOWLEDGE_ROOT}/runtime/python-deps:/opt/host-python:ro
+      - ${KNOWLEDGE_ROOT}/runtime/services:/opt/runtime:ro
+      - ${KNOWLEDGE_ROOT}/runtime/reranker-model:/home/aq/models/qwen3-reranker-0.6b:ro
+    tmpfs: [/tmp:size=128m]
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:11435/health', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 6
+      start_period: 40s
+    mem_limit: 3g
+    cpus: 2.0
+
+  docparser:
+    <<: *model
+    entrypoint: [python, /opt/runtime/run-mineru.py]
+    environment:
+      <<: *python-model-env
+      MODEL_PATH: /models/MinerU2.5-Pro
+      AUTO_SLEEP: "60"
+    volumes:
+      - ${KNOWLEDGE_ROOT}/runtime/python-deps:/opt/host-python:ro
+      - ${KNOWLEDGE_ROOT}/runtime/services:/opt/runtime:ro
+      - ${KNOWLEDGE_ROOT}/runtime/mineru-model:/models/MinerU2.5-Pro:ro
+    tmpfs: [/tmp:size=384m]
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 8
+      start_period: 40s
+    mem_limit: 4g
+    cpus: 2.0
+
+  mariadb:
+    image: ${KNOWLEDGE_MARIADB_IMAGE:?set the validated local MariaDB image}
+    pull_policy: never
+    environment:
+      MARIADB_DATABASE: knowledge_rag
+      MARIADB_USER: knowledge
+      MARIADB_PASSWORD_FILE: /run/knowledge/mariadb-password
+      MARIADB_ROOT_PASSWORD_FILE: /run/knowledge/mariadb-root-password
+      MARIADB_ROOT_HOST: localhost
+    command: [--innodb-buffer-pool-size=256M, --max-connections=32]
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      - ${KNOWLEDGE_ROOT}/secrets/mariadb-password:/run/knowledge/mariadb-password:ro
+      - ${KNOWLEDGE_ROOT}/secrets/mariadb-root-password:/run/knowledge/mariadb-root-password:ro
+    networks: [backend]
+    healthcheck:
+      test: [CMD, healthcheck.sh, --connect, --innodb_initialized]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 45s
+    restart: unless-stopped
+    stop_grace_period: 45s
+    pids_limit: 192
+    mem_limit: 1g
+    cpus: 1.5
+    logging: *logging
+
+  redis:
+    image: ${KNOWLEDGE_REDIS_IMAGE:?set the validated local Redis image}
+    pull_policy: never
+    command: [redis-server, /run/knowledge/redis.conf]
+    volumes:
+      - redis_data:/data
+      - ${KNOWLEDGE_ROOT}/secrets/redis.conf:/run/knowledge/redis.conf:ro
+    networks: [backend]
+    healthcheck:
+      test: [CMD-SHELL, 'REDISCLI_AUTH="$$(sed -n "s/^requirepass //p" /run/knowledge/redis.conf)" redis-cli ping | grep -qx PONG']
+      interval: 10s
+      timeout: 4s
+      retries: 4
+    restart: unless-stopped
+    pids_limit: 64
+    mem_limit: 192m
+    cpus: 0.5
+    logging: *logging
+
+networks:
+  ingress:
+    external: true
+    name: dokploy-network
+  backend:
+    internal: true
+
+volumes:
+  knowledge_data:
+  mariadb_data:
+  redis_data:

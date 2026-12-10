@@ -76,9 +76,23 @@ type GPUScheduler struct {
 // GPUSchedulerOption configures a GPUScheduler.
 type GPUSchedulerOption func(*GPUScheduler)
 
-// validateLoopbackURL checks that urlStr is safe for SSRF prevention:
-// host must be localhost, 127.0.0.1, or ::1 (loopback-only).
-func validateLoopbackURL(urlStr string) error {
+func schedulerAddressAllowed(addr string, allowedAddresses []string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	for _, allowed := range allowedAddresses {
+		if addr == strings.TrimSpace(allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateSchedulerURL(urlStr string, allowedAddresses []string) error {
 	if urlStr == "" {
 		return nil
 	}
@@ -86,12 +100,19 @@ func validateLoopbackURL(urlStr string) error {
 	if err != nil {
 		return fmt.Errorf("gpu-scheduler: parse URL %q: %w", urlStr, err)
 	}
-	host := u.Hostname()
-	if host == "" {
-		return fmt.Errorf("gpu-scheduler: URL %q has no host", urlStr)
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("gpu-scheduler: invalid HTTP sleep URL")
 	}
-	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
-		return fmt.Errorf("gpu-scheduler: URL %q host %q is not loopback — SSRF prevention", urlStr, host)
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	address := net.JoinHostPort(u.Hostname(), port)
+	if !schedulerAddressAllowed(address, allowedAddresses) {
+		return fmt.Errorf("gpu-scheduler: address %q is not allowed", address)
 	}
 	return nil
 }
@@ -158,9 +179,16 @@ func WithSchedulerSleepCooldown(d time.Duration) GPUSchedulerOption {
 //	GPU_SCHEDULER_RERANKER_SLEEP_BODY    — JSON body for reranker sleep (default: {"level":2})
 //	GPU_SCHEDULER_DOC_PARSER_SLEEP_URL   — Document parser model sleep API URL (default: empty)
 //	GPU_SCHEDULER_DOC_PARSER_SLEEP_BODY  — JSON body for doc parser sleep request (default: empty)
+//	GPU_SCHEDULER_ALLOWED_ADDRESSES      — operator-supplied comma-separated private host:port pairs (default: loopback only)
 //	GPU_SCHEDULER_TIMEOUT                — HTTP timeout (default: "30s")
 //	GPU_SCHEDULER_SLEEP_COOLDOWN          — wait after sleep for CUDA mem free (default: "0", Python services handle this)
 func NewGPUScheduler(opts ...GPUSchedulerOption) *GPUScheduler {
+	// Only the process environment can extend the set of addresses. URLs
+	// configured through the management API cannot grant additional access.
+	var allowedAddresses []string
+	if value := os.Getenv("GPU_SCHEDULER_ALLOWED_ADDRESSES"); value != "" {
+		allowedAddresses = strings.Split(value, ",")
+	}
 	s := &GPUScheduler{
 		rerankerSleepURL:  "",
 		rerankerSleepBody: `{"level":2}`,
@@ -171,13 +199,9 @@ func NewGPUScheduler(opts ...GPUSchedulerOption) *GPUScheduler {
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					// SSRF prevention: only allow loopback connections.
-					host, _, err := net.SplitHostPort(addr)
-					if err != nil {
-						host = addr
-					}
-					if host != "127.0.0.1" && host != "::1" && host != "localhost" {
-						return nil, fmt.Errorf("gpu-scheduler: connection to %q blocked (loopback only)", host)
+					// Check every dial, including redirects.
+					if !schedulerAddressAllowed(addr, allowedAddresses) {
+						return nil, fmt.Errorf("gpu-scheduler: connection to %q blocked", addr)
 					}
 					d := net.Dialer{}
 					return d.DialContext(ctx, network, addr)
@@ -225,11 +249,9 @@ func NewGPUScheduler(opts ...GPUSchedulerOption) *GPUScheduler {
 		opt(s)
 	}
 
-	// SSRF prevention: validate all sleep URLs are loopback-only and disable
-	// the scheduler if any are misconfigured.
 	if s.enabled {
 		for _, u := range []string{s.embeddingSleepURL, s.rerankerSleepURL, s.docParserSleepURL} {
-			if err := validateLoopbackURL(u); err != nil {
+			if err := validateSchedulerURL(u, allowedAddresses); err != nil {
 				s.logger.Errorf("%v — GPU scheduler disabled", err)
 				s.enabled = false
 				break
