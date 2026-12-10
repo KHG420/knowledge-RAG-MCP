@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -227,7 +228,7 @@ func BuildMux(srv *Server) http.Handler {
 	})
 
 	if cfg := srv.Config(); cfg != nil && cfg.APIToken != "" {
-		handler = knowledge.AuthMiddleware(cfg.APIToken)(handler)
+		handler = managementAuth(cfg.APIToken, os.Getenv("KNOWLEDGE_MCP_MANAGEMENT_ORIGIN"), handler)
 	}
 
 	return handler

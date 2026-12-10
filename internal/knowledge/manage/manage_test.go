@@ -1794,11 +1794,11 @@ func TestManage_Metrics_JSON(t *testing.T) {
 	mustGetBody(t, w, http.StatusOK)
 
 	var resp struct {
-		UptimeSeconds      float64 `json:"uptimeSeconds"`
-		TotalRequests      int64   `json:"totalRequests"`
-		MemoryAllocMB      float64 `json:"memoryAllocMB"`
-		Goroutines         int     `json:"goroutines"`
-		NumCPU             int     `json:"numCPU"`
+		UptimeSeconds float64 `json:"uptimeSeconds"`
+		TotalRequests int64   `json:"totalRequests"`
+		MemoryAllocMB float64 `json:"memoryAllocMB"`
+		Goroutines    int     `json:"goroutines"`
+		NumCPU        int     `json:"numCPU"`
 	}
 	json.Unmarshal([]byte(w.Body.String()), &resp)
 	if resp.NumCPU <= 0 {
@@ -2017,6 +2017,43 @@ func TestManage_Auth_HealthWithoutToken(t *testing.T) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+func TestManage_Auth_BrowserLogin(t *testing.T) {
+	const origin = "https://knowledge.example.test"
+	t.Setenv("KNOWLEDGE_MCP_MANAGEMENT_ORIGIN", origin)
+	_, srv, _, _ := newTestStoreWithConfig(t)
+	mux := manage.BuildMux(srv)
+
+	for _, tc := range []struct {
+		name, method, target, password, requestOrigin string
+		wantStatus                                    int
+		wantChallenge                                 bool
+	}{
+		{"browser challenge", "GET", origin + "/", "", "", http.StatusUnauthorized, true},
+		{"administrator page", "GET", origin + "/", "secret-token", "", http.StatusOK, false},
+		{"other credential denied", "GET", origin + "/api/knowledge-bases", "reader-token", "", http.StatusUnauthorized, false},
+		{"wrong host", "GET", "https://other.example.test/", "secret-token", "", http.StatusUnauthorized, false},
+		{"write without origin", "POST", origin + "/api/knowledge-bases", "secret-token", "", http.StatusForbidden, false},
+		{"cross-origin write", "POST", origin + "/api/knowledge-bases", "secret-token", "https://other.example.test", http.StatusForbidden, false},
+		{"same-origin write", "POST", origin + "/api/knowledge-bases", "secret-token", origin, http.StatusCreated, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.target, strings.NewReader(`{"name":"browser-smoke"}`))
+			if tc.password != "" {
+				req.SetBasicAuth("admin", tc.password)
+			}
+			if tc.requestOrigin != "" {
+				req.Header.Set("Origin", tc.requestOrigin)
+			}
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+			mustGetBody(t, w, tc.wantStatus)
+			if challenge := strings.HasPrefix(w.Header().Get("WWW-Authenticate"), "Basic "); challenge != tc.wantChallenge {
+				t.Errorf("Basic challenge = %t, want %t", challenge, tc.wantChallenge)
+			}
+		})
+	}
+}
+
 // ── Edge cases — search ───────────────────────────────────────────────────────
 // ═══════════════════════════════════════════════════════════════════════════════
 

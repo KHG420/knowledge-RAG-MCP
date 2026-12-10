@@ -33,6 +33,7 @@ services:
     pull_policy: never
     command: [serve, --config, /run/knowledge/knowledge-mcp.toml]
     environment:
+      KNOWLEDGE_MCP_MANAGEMENT_ORIGIN: https://knowledge.oceanpitech.com
       GPU_SCHEDULER_ALLOWED_ADDRESSES: ollama:11434,reranker:11435,docparser:8000
       GPU_SCHEDULER_EMBEDDING_SLEEP_BODY: '{"model":"qwen3-embedding:q4_k_m","keep_alive":0}'
       RERANK_BATCH_SIZE: "8"

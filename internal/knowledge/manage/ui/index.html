@@ -1209,14 +1209,14 @@ function renderKBHome() {
   list.innerHTML = kbs.map(function(kb) {
     var desc = kb.description ? escHtml(kb.description) : '';
     var descHtml = desc ? '<div class="kb-desc">' + desc + '</div>' : '';
-    return '<div class="kb-list-item" onclick="enterKB(\'' + escHtml(kb.name) + '\')">' +
+    return '<div class="kb-list-item" onclick="enterKB(' + handlerArgument(kb.name) + ')">' +
       '<div class="kb-icon">📂</div>' +
       '<div class="kb-info">' +
       '<div class="kb-name">' + escHtml(kb.name) + '</div>' +
       descHtml +
       '</div>' +
       '<div class="kb-meta-right">' +
-      '<span class="kb-del-btn" onclick="event.stopPropagation();deleteKB(\'' + escHtml(kb.name) + '\')" title="删除知识库">🗑️</span>' +
+      '<span class="kb-del-btn" onclick="event.stopPropagation();deleteKB(' + handlerArgument(kb.name) + ')" title="删除知识库">🗑️</span>' +
       '<span class="kb-arrow">➜</span>' +
       '</div>' +
       '</div>';
@@ -1264,6 +1264,12 @@ async function deleteKB(name) {
 }
 
 // === API ===
+var managementPrefix = window.location.pathname.replace(/\/$/, '');
+
+function managementURL(path) {
+  return managementPrefix + path;
+}
+
 // APIs that don't need a KB context — skip injecting the ?kb= param.
 var KB_UNAWARE_APIS = ['/api/knowledge-bases','/api/models','/api/config','/api/tool-descriptions','/api/restart','/api/health','/api/system-info'];
 
@@ -1281,7 +1287,7 @@ async function api(path, opts) {
     var sep = path.indexOf('?') >= 0 ? '&' : '?';
     url = path + sep + 'kb=' + encodeURIComponent(currentKB);
   }
-  var res = await fetch(url, opts);
+  var res = await fetch(managementURL(url), opts);
   var data = await res.json();
   if (!res.ok) throw new Error(data.error || 'request failed');
   return data;
@@ -1294,7 +1300,7 @@ async function apiRaw(path, opts) {
     var sep = path.indexOf('?') >= 0 ? '&' : '?';
     url = path + sep + 'kb=' + encodeURIComponent(currentKB);
   }
-  var res = await fetch(url, opts);
+  var res = await fetch(managementURL(url), opts);
   return await res.json();
 }
 
@@ -1437,7 +1443,7 @@ function render() {
 
   var tagHtml = '';
   if (currentTag) {
-    tagHtml = ' · 🏷️ ' + escHtml(currentTag) + ' <a href="#" onclick="event.preventDefault();filterByTag(\'' + escHtml(currentTag) + '\')" style="color:var(--danger);text-decoration:none;font-weight:600">✕</a>';
+    tagHtml = ' · 🏷️ ' + escHtml(currentTag) + ' <a href="#" onclick="event.preventDefault();filterByTag(' + handlerArgument(currentTag) + ')" style="color:var(--danger);text-decoration:none;font-weight:600">✕</a>';
   }
   document.getElementById('resultCount').innerHTML = fulltextMode
     ? '🔍 搜索结果 ' + total + ' 条'
@@ -1532,14 +1538,14 @@ function renderCards(items, isHits) {
   if (isHits) {
     grid.innerHTML = items.map(function(h) {
       var score = (h.score || 0).toFixed(3);
-      return '<div class="doc-card" onclick="showHitDetail(\'' + escHtml(h.docSlug) + '\')">' +
+      return '<div class="doc-card" onclick="showHitDetail(' + handlerArgument(h.docSlug) + ')">' +
         '<div class="card-top">' +
         '<div class="type-icon">📄</div>' +
         '<div class="card-info">' +
         '<div class="card-title">' + escHtml(h.docSlug) + '</div>' +
         '<div class="card-meta">' +
         '<span>⭐ ' + score + '</span>' +
-        '<span>' + (h.section || '') + '</span>' +
+        '<span>' + escHtml(h.section) + '</span>' +
         '</div></div></div>' +
         '<div style="font-size:13px;color:var(--text-secondary);margin-top:8px;line-height:1.5;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">' + escHtml(h.snippet||'') + '</div>' +
         '</div>';
@@ -1553,11 +1559,11 @@ function renderCards(items, isHits) {
     var vectorTag = d.hasVectors ? '<span class="badge badge-paper" style="background:var(--primary-light);color:var(--primary)" title="已向量化 ' + (d.vectorDim||'?') + ' 维">🧬 向量</span>' : '';
     var tombstoneTag = d.isTombstoned ? '<span class="badge badge-tombstone">🪦 已软删除</span>' : '';
     var tags = (d.tags||[]).map(function(t) {
-      return '<span class="badge" onclick="event.stopPropagation();filterByTag(\'' + escHtml(t) + '\')" style="cursor:pointer">' + escHtml(t) + '</span>';
+      return '<span class="badge" onclick="event.stopPropagation();filterByTag(' + handlerArgument(t) + ')" style="cursor:pointer">' + escHtml(t) + '</span>';
     }).join('');
     var cardClass = d.isTombstoned ? 'doc-card tombstoned' : 'doc-card';
     var ribbon = d.isTombstoned ? '<div class="tombstone-ribbon">已删除</div>' : '';
-    return '<div class="' + cardClass + '" onclick="showDetail(\'' + escHtml(d.slug) + '\')">' +
+    return '<div class="' + cardClass + '" onclick="showDetail(' + handlerArgument(d.slug) + ')">' +
       ribbon +
       '<div class="card-top">' +
       '<div class="type-icon">' + icon + '</div>' +
@@ -1566,10 +1572,10 @@ function renderCards(items, isHits) {
       '</div></div>' +
       '<div class="card-badges">' + tombstoneTag + paperTag + vectorTag + tags + '</div>' +
       '<div class="card-actions">' +
-      '<button class="btn-detail" onclick="event.stopPropagation();showDetail(\'' + escHtml(d.slug) + '\')">📖 查看详情</button>' +
+      '<button class="btn-detail" onclick="event.stopPropagation();showDetail(' + handlerArgument(d.slug) + ')">📖 查看详情</button>' +
       (d.isTombstoned
-        ? '<button class="btn-detail" style="color:var(--success);border-color:var(--success)" onclick="event.stopPropagation();restoreTombstone(\'' + escHtml(d.slug) + '\')">🔄 恢复</button>'
-        : '<button class="btn-delete-card" onclick="event.stopPropagation();confirmDelete(\'' + escHtml(d.slug) + '\',\'' + escHtml(d.name) + '\')">🗑️</button>') +
+        ? '<button class="btn-detail" style="color:var(--success);border-color:var(--success)" onclick="event.stopPropagation();restoreTombstone(' + handlerArgument(d.slug) + ')">🔄 恢复</button>'
+        : '<button class="btn-delete-card" onclick="event.stopPropagation();confirmDelete(' + handlerArgument(d.slug) + ',' + handlerArgument(d.name) + ')">🗑️</button>') +
       '</div></div>';
   }).join('');
 }
@@ -1583,11 +1589,11 @@ function renderTable(items, isHits) {
   if (isHits) {
     tbody.innerHTML = items.map(function(h) {
       return '<tr>' +
-        '<td><div class="doc-name-cell" onclick="showHitDetail(\'' + escHtml(h.docSlug) + '\')" style="cursor:pointer;color:var(--primary)">' + escHtml(h.docSlug) + '</div></td>' +
+        '<td><div class="doc-name-cell" onclick="showHitDetail(' + handlerArgument(h.docSlug) + ')" style="cursor:pointer;color:var(--primary)">' + escHtml(h.docSlug) + '</div></td>' +
         '<td><span class="doc-type-badge">🔍</span></td>' +
         '<td style="text-align:right;font-size:13px;color:var(--text-secondary)">' + (h.score||0).toFixed(3) + '</td>' +
-        '<td><span style="font-size:12px;color:var(--text-muted)">' + (h.section||'') + '</span></td>' +
-        '<td><button class="btn-delete" onclick="event.stopPropagation();showHitDetail(\'' + escHtml(h.docSlug) + '\')">📖 查看</button></td>' +
+        '<td><span style="font-size:12px;color:var(--text-muted)">' + escHtml(h.section) + '</span></td>' +
+        '<td><button class="btn-delete" onclick="event.stopPropagation();showHitDetail(' + handlerArgument(h.docSlug) + ')">📖 查看</button></td>' +
         '</tr>';
     }).join('');
     return;
@@ -1595,14 +1601,14 @@ function renderTable(items, isHits) {
 
   tbody.innerHTML = items.map(function(d) {
     var tags = (d.tags||[]).map(function(t) {
-      return '<span class="tag" onclick="filterByTag(\'' + escHtml(t) + '\')">' + escHtml(t) + '</span>';
+      return '<span class="tag" onclick="filterByTag(' + handlerArgument(t) + ')">' + escHtml(t) + '</span>';
     }).join(' ');
     var rowClass = d.isTombstoned ? 'tombstoned' : '';
     var tombstoneBadge = d.isTombstoned ? ' <span class="cell-tombstone-badge">🪦 已软删除</span>' : '';
     var actions = d.isTombstoned
-      ? '<button class="btn-delete" style="border-color:var(--success);color:var(--success);margin-right:4px" onclick="restoreTombstone(\'' + escHtml(d.slug) + '\')">🔄 恢复</button>'
-      : '<button class="btn-delete" style="border-color:var(--primary);color:var(--primary);margin-right:4px" onclick="showDetail(\'' + escHtml(d.slug) + '\')">📖</button>' +
-        '<button class="btn-delete" onclick="confirmDelete(\'' + escHtml(d.slug) + '\',\'' + escHtml(d.name) + '\')">🗑️</button>';
+      ? '<button class="btn-delete" style="border-color:var(--success);color:var(--success);margin-right:4px" onclick="restoreTombstone(' + handlerArgument(d.slug) + ')">🔄 恢复</button>'
+      : '<button class="btn-delete" style="border-color:var(--primary);color:var(--primary);margin-right:4px" onclick="showDetail(' + handlerArgument(d.slug) + ')">📖</button>' +
+        '<button class="btn-delete" onclick="confirmDelete(' + handlerArgument(d.slug) + ',' + handlerArgument(d.name) + ')">🗑️</button>';
     return '<tr class="' + rowClass + '">' +
       '<td><div class="doc-name-cell" title="' + escHtml(d.name) + '">' + escHtml(d.name) + tombstoneBadge + '</div></td>' +
       '<td><span class="doc-type-badge">' + escHtml(d.sourceType||'') + '</span></td>' +
@@ -1723,8 +1729,8 @@ async function loadContentPreview(slug) {
   var toggleBtn = document.getElementById('previewToggleBtn');
 
   // Set download link
-  downloadLink.href = '/api/documents/' + encodeURIComponent(slug) + '/download?' +
-    (typeof currentKB !== 'undefined' && currentKB ? 'kb=' + encodeURIComponent(currentKB) : '');
+  downloadLink.href = managementURL('/api/documents/' + encodeURIComponent(slug) + '/download?' +
+    (currentKB ? 'kb=' + encodeURIComponent(currentKB) : ''));
 
   // Reset
   toggleBtn.textContent = '展开全部';
@@ -1866,7 +1872,7 @@ async function uploadFiles(fileList) {
   });
 
   try {
-    var resp = await fetch(url, { method: 'POST', body: formData, signal: abortController.signal });
+    var resp = await fetch(managementURL(url), { method: 'POST', body: formData, signal: abortController.signal });
     if (!resp.ok) {
       var errText = await resp.text();
       var errMsg = '上传失败 (HTTP ' + resp.status + ')';
@@ -1938,7 +1944,7 @@ function subscribeTaskEvents(taskId, stagesEl, statusEl, queueEntry, queue) {
     activeEventSources[taskId].close();
   }
 
-  var es = new EventSource('/api/tasks/' + encodeURIComponent(taskId) + '/events');
+  var es = new EventSource(managementURL('/api/tasks/' + encodeURIComponent(taskId) + '/events'));
   activeEventSources[taskId] = es;
 
   es.addEventListener('progress', function(e) {
@@ -2050,7 +2056,7 @@ function restoreUploadQueue() {
 
 // fetchTaskStatus queries the server for task state and renders accordingly.
 function fetchTaskStatus(q, item, stagesEl, statusEl, queue) {
-  fetch('/api/tasks/' + encodeURIComponent(q.taskId))
+  fetch(managementURL('/api/tasks/' + encodeURIComponent(q.taskId)))
     .then(function(resp) {
       if (!resp.ok) {
         // Task not found (expired, cleaned up, or tasks dir missing)
@@ -2354,7 +2360,7 @@ async function loadTombstones() {
         + '<td>' + formatTime(t.deletedAt) + '</td>'
         + '<td>' + statusHtml + '</td>'
         + '<td style="font-size:12px;color:var(--text-secondary)">' + escHtml(t.reason || '-') + '</td>'
-        + '<td><button onclick="restoreTombstone(\'' + escHtml(t.docSlug) + '\')">↩ 恢复</button></td>'
+        + '<td><button onclick="restoreTombstone(' + handlerArgument(t.docSlug) + ')">↩ 恢复</button></td>'
         + '</tr>';
     }
     html += '</tbody></table>';
@@ -2715,7 +2721,7 @@ async function loadStatusObj() {
 // === KB Export ===
 function exportKB() {
   if (!currentKB) return;
-  window.open('/api/knowledge-bases/'+encodeURIComponent(currentKB)+'/export?kb='+encodeURIComponent(currentKB), '_blank');
+  window.open(managementURL('/api/knowledge-bases/'+encodeURIComponent(currentKB)+'/export?kb='+encodeURIComponent(currentKB)), '_blank');
 }
 
 // === Batch operations ===
@@ -2915,7 +2921,7 @@ async function runRebuildVectorsFromPanel() {
       + '<div style="margin-top:8px;max-height:200px;overflow-y:auto" id="rebuildLog"></div>';
 
     // Subscribe to SSE for progress
-    var es = new EventSource('/api/tasks/' + encodeURIComponent(data.taskId) + '/events');
+    var es = new EventSource(managementURL('/api/tasks/' + encodeURIComponent(data.taskId) + '/events'));
     window._rebuildES = es;
     var previousEventType = '';
 
@@ -3038,11 +3044,11 @@ function closeToolDescsPanel() {
 function loadToolDescs() {
   var body = document.getElementById('toolDescsBody');
   body.innerHTML = '<div style="text-align:center;padding:20px"><div class="spinner" style="margin:0 auto 10px"></div>加载中…</div>';
-  fetch('/api/tool-descriptions').then(function(r){return r.json();}).then(function(d){
+  fetch(managementURL('/api/tool-descriptions')).then(function(r){return r.json();}).then(function(d){
     toolDescsData = d;
     renderToolDescsForm(d);
   }).catch(function(e){
-    body.innerHTML = '<div style="color:var(--danger);text-align:center;padding:20px">加载失败: ' + e.message + '</div>';
+    body.innerHTML = '<div style="color:var(--danger);text-align:center;padding:20px">加载失败: ' + escHtml(e.message) + '</div>';
   });
 }
 
@@ -3078,7 +3084,7 @@ function saveToolDescs() {
     // Only store values that differ from the default; empty means "use default".
     td[f.key] = (val === def) ? '' : val;
   });
-  fetch('/api/tool-descriptions', {
+  fetch(managementURL('/api/tool-descriptions'), {
     method: 'PUT',
     headers: {'Content-Type':'application/json'},
     body: JSON.stringify(td)
@@ -3099,9 +3105,13 @@ function escHtml(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
+function handlerArgument(value) {
+  return escHtml(JSON.stringify(value == null ? '' : String(value)));
+}
+
 function restartService() {
   if (!confirm('确定要重启 MCP 服务吗？\n\n重启期间服务暂时不可用，约 2-3 秒后恢复。')) return;
-  fetch('/api/restart', {method:'POST'}).then(function(r){return r.json();}).then(function(d){
+  fetch(managementURL('/api/restart'), {method:'POST'}).then(function(r){return r.json();}).then(function(d){
     if (d.ok) {
       var el = document.createElement('div');
       el.style.cssText = 'position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--surface);border:2px solid var(--primary);border-radius:12px;padding:24px 36px;z-index:9999;text-align:center;font-size:16px';
