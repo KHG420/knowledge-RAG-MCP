@@ -57,6 +57,9 @@ func BuildMux(srv *Server) http.Handler {
 	mux.HandleFunc("GET /api/documents/{slug}/review", srv.handleReview)
 	mux.HandleFunc("PUT /api/documents/{slug}/review", srv.handleReview)
 
+	mux.HandleFunc("GET /api/claim-quality", srv.handleQuality)
+	mux.HandleFunc("POST /api/claim-quality/{id}", srv.handleQuality)
+
 	// ── Search ──
 	mux.HandleFunc("GET /api/search", srv.handleManageSearch)
 	mux.HandleFunc("POST /api/search-console", srv.handleSearchConsole)

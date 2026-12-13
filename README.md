@@ -252,3 +252,7 @@ docs/
 ## License
 
 MIT
+
+### Claim retrieval evaluation
+
+An authenticated administrator lists `GET /api/claim-quality?kb=claim-replies` and replays one fixed sample with `POST /api/claim-quality/eosp?kb=claim-replies`. Run requests serially. The server admits one replay at a time (429 when busy), with a 16 s timeout. Each response contains the timestamp, failure flag, coverage by historical action, title relevance, structural applicability and the verified passage citation when present. Each sample keeps only its latest result under `.claim-quality/v1`. No message, customer details, generated answer or business data is stored. Failed and unrun cases do not enter success rates. Negative controls measure whether the action and subject match an unexpected historical answer. The measurements describe retrieval and formatting. Contract applicability and the effect of correspondence require separate human verification.
