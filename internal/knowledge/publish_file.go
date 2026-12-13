@@ -44,6 +44,26 @@ func (s *Store) ReplaceDocumentContext(ctx context.Context, slug, path string) (
 }
 
 func (s *Store) publishFile(ctx context.Context, db *MySQLBackend, path, replaces string, progress ProgressFunc, tags ...string) (DocumentMeta, error) {
+	return s.publishIdentified(ctx, db, path, replaces, "", progress, tags...)
+}
+
+// ImportClaimFeedback uses a stable identifier for idempotent, insert-only
+// publication. It cannot replace another document or revive old approvals.
+func (s *Store) ImportClaimFeedback(ctx context.Context, path, key string) (DocumentMeta, error) {
+	db, ok := s.backend.(*MySQLBackend)
+	base := strings.TrimSuffix(filepath.Base(path), ".md")
+	decoded, err := hex.DecodeString(key)
+	if !ok || s.kbName != ClaimLibrary || err != nil || len(decoded) != 32 || !strings.HasPrefix(base, "claim-reply-") || s.ValidateComponent(base) != nil {
+		return DocumentMeta{}, ErrPublicationConflict
+	}
+	slug := base + "-feedback-" + key
+	if _, err := os.Stat(s.reviewPath(slug)); !errors.Is(err, os.ErrNotExist) || s.IsTombstoned(slug) {
+		return DocumentMeta{}, ErrPublicationConflict
+	}
+	return s.publishIdentified(ctx, db, path, "", slug, nil, "已发复盘", "脱敏改写")
+}
+
+func (s *Store) publishIdentified(ctx context.Context, db *MySQLBackend, path, replaces, fixed string, progress ProgressFunc, tags ...string) (DocumentMeta, error) {
 	report := func(stage, status string) {
 		if progress != nil {
 			progress(ProgressEvent{Stage: stage, Status: status})
@@ -91,7 +111,10 @@ func (s *Store) publishFile(ctx context.Context, db *MySQLBackend, path, replace
 	if len(base) > 200 {
 		base = base[:200]
 	}
-	slug := base + "-" + strings.ToLower(rand.Text())
+	slug := fixed
+	if slug == "" {
+		slug = base + "-" + strings.ToLower(rand.Text())
+	}
 	ext := strings.ToLower(filepath.Ext(path))
 	meta := DocumentMeta{
 		Slug: slug, OriginalName: filepath.Base(path), SourceType: strings.TrimPrefix(ext, "."),

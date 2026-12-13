@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -48,6 +49,9 @@ func (s *Store) reviewPath(slug string) string {
 
 func (s *Store) ReviewFor(slug, version string) (Review, error) {
 	current := Review{Version: version, Kind: "reference", Scope: "library", Status: "pending"}
+	if s.kbName == ClaimLibrary && strings.HasPrefix(slug, "claim-reply-") && strings.Contains(slug, "-feedback-") {
+		current.Kind = "case"
+	}
 	f, err := os.Open(s.reviewPath(slug))
 	if errors.Is(err, os.ErrNotExist) {
 		// Other existing libraries keep their ordinary visibility until explicitly governed.
