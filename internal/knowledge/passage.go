@@ -68,6 +68,9 @@ func (s *Store) ResearchPassage(ctx context.Context, slug, chunkID string, limit
 	if doc.Version == "" {
 		doc.Version = slug
 	}
+	if !s.CanRetrieve(slug, doc.Version) {
+		return DocumentInfo{}, "", false, ErrNotReleased
+	}
 	text, truncated := LimitPassage(content, limit)
 	return doc, text, truncated, nil
 }

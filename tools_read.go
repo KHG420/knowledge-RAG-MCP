@@ -81,7 +81,25 @@ func registerRead(s *server.MCPServer, store *knowledge.Store, logger *logging.L
 		}
 
 		section := strings.EqualFold(getString(req, "level"), "section")
-		if kbName != "" {
+		if kbName == "" {
+			if getString(req, "version") != "" {
+				return mcp.NewToolResultError("kbName is required when checking a document version"), nil
+			}
+			names, err := store.ListKBs()
+			if err != nil {
+				return mcp.NewToolResultError("unable to resolve library"), nil
+			}
+			for _, name := range names {
+				if _, _, _, err := store.WithKB(name).ResearchPassage(ctx, docSlug, chunkID, 1); err == nil {
+					kbName = name
+					break
+				}
+			}
+			if kbName == "" {
+				return mcp.NewToolResultError("the cited passage is unavailable or has changed; repeat the search"), nil
+			}
+		}
+		{
 			view := store.WithKB(kbName)
 			doc, body, truncated, err := view.ResearchPassage(ctx, docSlug, chunkID, knowledge.MaxPassageRunes)
 			version := getString(req, "version")
@@ -97,6 +115,10 @@ func registerRead(s *server.MCPServer, store *knowledge.Store, logger *logging.L
 				if err != nil {
 					return mcp.NewToolResultError("the requested context could not be read"), nil
 				}
+				current, _, _, checkErr := view.ResearchPassage(ctx, docSlug, chunkID, 1)
+				if checkErr != nil || current.Version != doc.Version {
+					return mcp.NewToolResultError("the cited passage has changed; repeat the search"), nil
+				}
 				body, truncated = knowledge.LimitPassage(body, knowledge.MaxPassageRunes)
 			}
 			ev := knowledge.EvidenceChunk{
@@ -110,26 +132,6 @@ func registerRead(s *server.MCPServer, store *knowledge.Store, logger *logging.L
 			data, err := json.MarshalIndent(ev, "", "  ")
 			return mcp.NewToolResultText(string(data)), err
 		}
-		if getString(req, "version") != "" {
-			return mcp.NewToolResultError("kbName is required when checking a document version"), nil
-		}
-		if section {
-			text, err := tryReadSection(store, kbName, docSlug, chunkID)
-			if err != nil {
-				return mcp.NewToolResultError(err.Error()), nil
-			}
-			logger.WithModule("tool").Debugf("knowledge_read: section slug=%q chunk=%q kb=%q ok", docSlug, chunkID, kbName)
-			evidence, _ := buildEvidenceJSON(store, kbName, docSlug, chunkID, text)
-			return mcp.NewToolResultText(evidence), nil
-		}
-
-		text, err := tryReadChunk(store, kbName, docSlug, chunkID, ctxCount)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		logger.WithModule("tool").Debugf("knowledge_read: chunk slug=%q chunk=%q ctx=%d kb=%q textlen=%d", docSlug, chunkID, ctxCount, kbName, len(text))
-		evidence, _ := buildEvidenceJSON(store, kbName, docSlug, chunkID, text)
-		return mcp.NewToolResultText(evidence), nil
 	})
 }
 
@@ -177,54 +179,6 @@ func readSection(store *knowledge.Store, docSlug, chunkID string) (string, error
 		}
 	}
 	return store.ReadChunk(docSlug, chunkID)
-}
-
-// tryReadChunk reads a chunk from a specific KB, or searches across all KBs
-// when kbName is empty.
-func tryReadChunk(store *knowledge.Store, kbName, docSlug, chunkID string, ctxCount int) (string, error) {
-	if kbName != "" {
-		return store.WithKB(kbName).ReadChunkContext(docSlug, chunkID, ctxCount)
-	}
-	kbs, err := store.ListKBs()
-	if err != nil {
-		return "", err
-	}
-	var lastErr error
-	for _, kb := range kbs {
-		text, err := store.WithKB(kb).ReadChunkContext(docSlug, chunkID, ctxCount)
-		if err == nil {
-			return text, nil
-		}
-		lastErr = err
-	}
-	if lastErr != nil {
-		return "", fmt.Errorf("chunk %q not found in document %q across %d KBs: %w — the document may have been deleted or re-indexed; try re-searching", chunkID, docSlug, len(kbs), lastErr)
-	}
-	return "", fmt.Errorf("document %q not found in any of %d KBs — try re-searching to get current results", docSlug, len(kbs))
-}
-
-// tryReadSection reads a section chunk from a specific KB, or searches across
-// all KBs when kbName is empty.
-func tryReadSection(store *knowledge.Store, kbName, docSlug, chunkID string) (string, error) {
-	if kbName != "" {
-		return readSection(store.WithKB(kbName), docSlug, chunkID)
-	}
-	kbs, err := store.ListKBs()
-	if err != nil {
-		return "", err
-	}
-	var lastErr error
-	for _, kb := range kbs {
-		text, err := readSection(store.WithKB(kb), docSlug, chunkID)
-		if err == nil {
-			return text, nil
-		}
-		lastErr = err
-	}
-	if lastErr != nil {
-		return "", fmt.Errorf("section read failed for document %q across %d KBs: %w — try reading at chunk level or re-searching", docSlug, len(kbs), lastErr)
-	}
-	return "", fmt.Errorf("document %q not found in any of %d KBs — try re-searching to get current results", docSlug, len(kbs))
 }
 
 // buildEvidenceJSON constructs an EvidenceChunk JSON string that wraps the

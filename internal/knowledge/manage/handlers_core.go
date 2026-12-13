@@ -22,19 +22,20 @@ import (
 
 // manageDocItem is the JSON shape for a document in the management list API.
 type manageDocItem struct {
-	Slug         string   `json:"slug"`
-	Name         string   `json:"name"`
-	SourceType   string   `json:"sourceType"`
-	ChunkCount   int      `json:"chunkCount"`
-	TotalChars   int      `json:"totalChars"`
-	AddedAt      string   `json:"addedAt"`
-	Title        string   `json:"title,omitempty"`
-	Authors      []string `json:"authors,omitempty"`
-	IsPaper      bool     `json:"isPaper"`
-	Tags         []string `json:"tags"`
-	HasVectors   bool     `json:"hasVectors"`
-	VectorDim    int      `json:"vectorDim,omitempty"`
-	IsTombstoned bool     `json:"isTombstoned"`
+	Slug         string            `json:"slug"`
+	Name         string            `json:"name"`
+	SourceType   string            `json:"sourceType"`
+	ChunkCount   int               `json:"chunkCount"`
+	TotalChars   int               `json:"totalChars"`
+	AddedAt      string            `json:"addedAt"`
+	Title        string            `json:"title,omitempty"`
+	Authors      []string          `json:"authors,omitempty"`
+	IsPaper      bool              `json:"isPaper"`
+	Tags         []string          `json:"tags"`
+	HasVectors   bool              `json:"hasVectors"`
+	VectorDim    int               `json:"vectorDim,omitempty"`
+	Review       *knowledge.Review `json:"review,omitempty"`
+	IsTombstoned bool              `json:"isTombstoned"`
 }
 
 // ── Vector status helper ─────────────────────────────────────────────────────
@@ -46,6 +47,11 @@ func populateVectorStatus(svc knowledge.ManageService, items []manageDocItem) {
 		index, err := svc.ReadChunksIndex(items[i].Slug)
 		if err != nil || index == nil {
 			continue
+		}
+		if view, ok := svc.(*knowledge.Store); ok && index.Checksum != "" {
+			if review, err := view.ReviewFor(items[i].Slug, index.Checksum); err == nil && review.Status != "unmanaged" {
+				items[i].Review = &review
+			}
 		}
 		items[i].HasVectors = index.HasVectors
 		items[i].VectorDim = index.VectorDim
@@ -164,9 +170,6 @@ func (srv *Server) handleManageList(w http.ResponseWriter, r *http.Request) {
 		return less
 	})
 
-	// Populate vector status from chunks_index (lightweight, batched).
-	populateVectorStatus(svc, items)
-
 	// Paginate
 	end := offset + limit
 	if end > total {
@@ -176,6 +179,7 @@ func (srv *Server) handleManageList(w http.ResponseWriter, r *http.Request) {
 		offset = total
 	}
 	page := items[offset:end]
+	populateVectorStatus(svc, page)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"documents":   page,

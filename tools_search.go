@@ -178,7 +178,7 @@ func registerSearch(s *server.MCPServer, store *knowledge.Store, logger *logging
 				views[hit.KBName] = view
 			}
 			doc, content, truncated, err := view.ResearchPassage(ctx, hit.Document.ID, hit.Location.ChunkID, remainingRunes)
-			if errors.Is(err, knowledge.ErrPassageUnavailable) {
+			if errors.Is(err, knowledge.ErrPassageUnavailable) || errors.Is(err, knowledge.ErrNotReleased) {
 				continue
 			}
 			if err != nil {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -69,6 +71,30 @@ func registerList(s *server.MCPServer, store *knowledge.Store, logger *logging.L
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
+		// Document titles and abstracts are also evidence. Never list a withdrawn version.
+		views := map[string]*knowledge.Store{}
+		full = slices.DeleteFunc(full, func(doc knowledge.DocumentMeta) bool {
+			kb := kbName
+			if kb == "" && len(doc.Tags) > 0 {
+				kb, _ = strings.CutPrefix(doc.Tags[len(doc.Tags)-1], "kb:")
+			}
+			if kb == "" || ctx.Err() != nil {
+				return true
+			}
+			v := views[kb]
+			if v == nil {
+				v = store.WithKB(kb)
+				views[kb] = v
+			}
+			if v.KBName() != kb {
+				return true
+			}
+			if r, err := v.ReviewFor(doc.Slug, ""); err == nil && r.Status == "unmanaged" {
+				return false
+			}
+			r, err := v.CurrentReview(doc.Slug)
+			return err != nil || !r.Usable(time.Now())
+		})
 		if len(full) == 0 {
 			return mcp.NewToolResultText("Knowledge base is empty."), nil
 		}
