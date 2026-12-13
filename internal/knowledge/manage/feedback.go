@@ -19,7 +19,7 @@ import (
 
 var (
 	feedbackID   = regexp.MustCompile("^[0-9a-f]{64}$")
-	subjectName  = regexp.MustCompile("^(航段结束|顺流|逆流|海流资料|气象报告|停航|波高|绕航|换油|污底|对水航速|连续天气|涌浪|合格天气|海峡|航速宽限|节油抵扣|压载|轻油)$")
+	subjectName  = regexp.MustCompile("^[一-龥]{2,16}$")
 	enLine       = regexp.MustCompile("^[a-zA-Z ,.'?-]{6,180}$")
 	zhLine       = regexp.MustCompile("^[一-龥，。！？、；]{6,180}$")
 	feedbackGate sync.Mutex
@@ -98,6 +98,28 @@ func readFeedback(dir, id string) (feedbackEntry, error) {
 	return entry, nil
 }
 
+// An override applies only to the new pending document. The operator's
+// submitted, de-identified feedback and its stable identifier stay untouched.
+func (entry *feedbackEntry) confirmSubject(body io.Reader) error {
+	buf, err := io.ReadAll(io.LimitReader(body, 257))
+	if err != nil || len(buf) > 256 {
+		return errors.New("invalid subject")
+	}
+	if len(buf) == 0 {
+		return nil
+	}
+	var request struct {
+		Subject string `json:"subject"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(buf))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || !subjectName.MatchString(request.Subject) {
+		return errors.New("invalid subject")
+	}
+	entry.Feedback.Subject = request.Subject
+	return nil
+}
+
 func (srv *Server) handleClaimFeedback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.URL.Query().Get("kb") != knowledge.ClaimLibrary {
@@ -118,6 +140,10 @@ func (srv *Server) handleClaimFeedback(w http.ResponseWriter, r *http.Request) {
 		entry, err := readFeedback(dir, r.PathValue("id"))
 		if err != nil {
 			writeError(w, 404, "feedback unavailable")
+			return
+		}
+		if entry.confirmSubject(r.Body) != nil {
+			writeError(w, 400, "invalid subject")
 			return
 		}
 		release, ok := srv.admitUpload(w)

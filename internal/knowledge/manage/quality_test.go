@@ -25,7 +25,7 @@ func TestQualityRequiresApplicableCase(t *testing.T) {
 		t.Fatal(r)
 	}
 	var neg qualityResult
-	checkCase(qualitySet[6], &neg, doc, "a", body, false)
+	checkCase(qualitySet[len(qualitySet)-2], &neg, doc, "a", body, false)
 	if neg.Relevant {
 		t.Fatal("wrong action treated as an answer")
 	}

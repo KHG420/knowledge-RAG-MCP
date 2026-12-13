@@ -33,6 +33,11 @@ var qualitySet = []qualityCase{
 	{"weather", "两家气象机构的结论不同，如何解释？", "对齐时空点", false, "explain", "气象报告 weather reports", "气象报告"},
 	{"hull", "租家指称船底污损，船东该如何转述？", "核对转述范围", false, "relay", "污底 hull fouling", "污底"},
 	{"savings", "同时质疑报告时限和节油抵扣，应先核实什么？", "复核合同解释", false, "review-position", "节油抵扣 fuel savings", "节油抵扣"},
+	{"grid-current", "网格海流和船位实测为什么有差异？", "解释网格和点位观测的区别", false, "explain", "海流 网格 观测 数据精度 gridded ocean currents measured on board", "海流网格"},
+	{"compare-periods", "修订时能否给出纳入及剔除该时段的两组结果？", "分列复算情形", false, "recalculate", "纳入 剔除 两种情形 结果对比 include exclude comparison", "纳入和剔除"},
+	{"speed-source", "报告航速采用船长午报还是 AIS？", "核对航速来源", false, "check-report", "航速数据 来源 午报 AIS speed source noon report", "报告航速"},
+	{"safe-speed", "为安全减速需提供哪些记录？", "核对通报和日志", false, "request-evidence", "安全减速 通报 航行记录 speed reduction for safety logbook", "安全减速"},
+	{"award-source", "对方援引裁决摘要，如何核实？", "索取裁决出处", false, "request-evidence", "仲裁裁决 摘要 具体出处 arbitration award citation", "裁决摘要"},
 	{"demurrage", "如何确定滞期费的支付期限？", "无对应案例", true, "explain", "滞期费 demurrage", "滞期费"},
 	{"insurance", "船壳保险免赔额如何复算？", "无对应案例", true, "recalculate", "船壳保险 hull insurance", "船壳保险"},
 }

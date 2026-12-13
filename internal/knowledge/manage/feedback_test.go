@@ -42,3 +42,19 @@ func TestOnlySanitizedFeedbackBecomesACase(t *testing.T) {
 		t.Fatal("feedback key in prose")
 	}
 }
+
+func TestNewSubjectAndAdminReview(t *testing.T) {
+	var e feedbackEntry
+	e.Feedback.Subject = "轴功率数据"
+	if err := e.confirmSubject(strings.NewReader("")); err != nil || e.Feedback.Subject != "轴功率数据" {
+		t.Fatal("legacy submission changed")
+	}
+	for _, bad := range []string{`{"subject":"船"}`, `{"subject":"编号A23"}`, `{"subject":"客户@地址"}`, `{"subject":"测试主题","action":"relay"}`, `{"subject":"测试主题"}{}`, strings.Repeat(" ", 257)} {
+		if e.confirmSubject(strings.NewReader(bad)) == nil || e.Feedback.Subject != "轴功率数据" {
+			t.Fatal("unsafe override")
+		}
+	}
+	if e.confirmSubject(strings.NewReader(`{"subject":"轴功率核验"}`)) != nil || !strings.HasPrefix(e.markdown(), "# 轴功率核验 · 已发复盘") {
+		t.Fatal("new topic missing")
+	}
+}
